@@ -2,6 +2,11 @@ window.__ModuleLoader__.load({
   id: 'dsh-usage',
   factory(require) {
     const React = require('react');
+    // The frame renders `shell.overlay` inside `.overlayLayer { z-index: 20 }`, a stacking context
+    // that also caps every child: on a narrow viewport the sidebar drawer (z-index 70/80) paints
+    // above it no matter what z-index the dialog asks for. Portal the modal to <body> to escape.
+    let ReactDOM = null;
+    try { ReactDOM = require('react-dom'); } catch {}
     const h = React.createElement;
 
     const NS = 'dsh-usage';
@@ -88,10 +93,14 @@ window.__ModuleLoader__.load({
   gap: 7px; margin: 0; padding: 0 8px; font-family: inherit; font-size: 12px; line-height: 18px; display: flex; overflow: hidden; }
 .dshu-entry:hover { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }
 .dshu-entry-label { white-space: nowrap; overflow: hidden; }
-.dshu-overlay { z-index: 1000; justify-content: center; align-items: center; display: flex; position: fixed; inset: 0; }
+.dshu-overlay { z-index: 1000000; justify-content: center; align-items: center; display: flex; position: fixed; inset: 0; }
 .dshu-mask { position: absolute; inset: 0; background: var(--dsw-alias-bg-mask-1, var(--dsw-alias-bg-base)); backdrop-filter: var(--dsw-mask-blur); opacity: 0.9; }
+/* Opaque panel: the menu-fill token is a translucent surface (e.g. #f8f9faf0), so paint the raised
+   layer over the base colour instead of reusing it. */
 .dshu-dialog { position: relative; z-index: 1; width: min(92vw, 620px); max-height: 80vh; overflow: auto; box-sizing: border-box;
-  background: var(--dsw-specific-menu, var(--dsw-alias-bg-layer-1)); border: 1px solid var(--dsw-alias-border-l2);
+  background-color: var(--dsw-alias-bg-base);
+  background-image: linear-gradient(var(--dsw-alias-bg-layer-1), var(--dsw-alias-bg-layer-1));
+  border: 1px solid var(--dsw-alias-border-l2);
   border-radius: 14px; padding: 18px 18px 20px; }
 .dshu-header { display: flex; align-items: center; gap: 12px; margin-bottom: 16px; flex-wrap: wrap; }
 .dshu-title { font-size: 15px; font-weight: 600; color: var(--dsw-alias-label-primary); margin: 0; }
@@ -447,10 +456,13 @@ window.__ModuleLoader__.load({
         return () => window.removeEventListener('keydown', onKey);
       }, [open]);
       if (!open) return null;
-      return h('div', { className: 'dshu-overlay' },
+      const overlay = h('div', { className: 'dshu-overlay' },
         h('div', { className: 'dshu-mask', onClick: () => popupStore.set(false) }),
         h('div', { className: 'dshu-dialog', role: 'dialog', 'aria-label': localeHandle.t('panel') },
           h(UsagePage, { onClose: () => popupStore.set(false) })));
+      return ReactDOM && typeof ReactDOM.createPortal === 'function'
+        ? ReactDOM.createPortal(overlay, document.body)
+        : overlay;
     }
 
     return {
@@ -460,6 +472,10 @@ window.__ModuleLoader__.load({
         localeHandle = { t: ctx.locale.bind(NS) };
         ctx.slots.inject('settings.launcher', () => ctx.slots.register({
           name: 'settings.launcher',
+          // DSH ≥ 0.2.1: the shipped settings-account package also registers this
+          // single slot at the default priority 0; a same-priority registration
+          // throws and kills this client half. Lower value renders (shadows).
+          priority: -10,
           locale: NS,
         }, LauncherRow));
         ctx.slots.inject('shell.overlay', () => ctx.slots.register({
