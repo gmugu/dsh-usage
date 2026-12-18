@@ -79,7 +79,7 @@ qianwen login
 
 ## 已知限制
 
-- 仅实测 DSH `0.2.0-rc.2` + Node 24（`engines.dsh` 声明兼容 0.2 线）
+- 已按 DSH `0.3.0-rc.4` 适配 + Node 24（`engines.dsh` 声明兼容 0.2 / 0.3 线）
 - 团队套餐必须配置组织/项目 ID，插件无法用 API Key 反查
 - DeepSeek 官方无订阅套餐接口，这里显示的是 API 账户余额
 
