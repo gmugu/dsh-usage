@@ -34,6 +34,7 @@ window.__ModuleLoader__.load({
       zhipuEndpoint: 'https://open.bigmodel.cn',
       deepseekEnabled: true,
       qwenEnabled: true,
+      momaEnabled: true,
       refreshMinutes: 5,
       warnRemainingPct: 20,
     });
@@ -42,6 +43,7 @@ window.__ModuleLoader__.load({
     ]);
     const DEEPSEEK_CONFIG_FIELDS = Object.freeze(['deepseekEnabled']);
     const QWEN_CONFIG_FIELDS = Object.freeze(['qwenEnabled']);
+    const MOMA_CONFIG_FIELDS = Object.freeze(['momaEnabled']);
     const GENERAL_CONFIG_FIELDS = Object.freeze(['refreshMinutes', 'warnRemainingPct']);
     function isModelSettingsNamespace(namespace) {
       const name = String(namespace || '');
@@ -127,6 +129,7 @@ window.__ModuleLoader__.load({
       settingsDeepSeekKeyPlaceholder: '输入 DeepSeek API Key',
       settingsDeepSeekHint: 'API Key 保存在 DSH 本机凭据库，未单独填写时自动复用模型配置中的 DeepSeek Key。',
       settingsQwenToggleLabel: '启用千问 Token Plan',
+      settingsMomaToggleLabel: '启用移动云 Token Plan',
       settingsQwenCredentialLabel: '千问凭据',
       settingsQwenCredentialPlaceholder: '输入千问模型 API Key',
       settingsQwenHint: '用量数据来自官方千问 CLI 登录态。这里填写 DSH 中千问模型的 API Key（引用名 QWEN_TOKEN_PLAN_CN_API_KEY）即可显示卡片，未单独填写时自动复用模型配置中的千问 Key；实际查询需在用量面板登录千问 CLI（qianwen login）。',
@@ -234,6 +237,7 @@ window.__ModuleLoader__.load({
       settingsDeepSeekKeyPlaceholder: 'Enter the DeepSeek API key',
       settingsDeepSeekHint: 'The API key stays in the local DSH credential store and falls back to the DeepSeek key in the model configuration when left blank.',
       settingsQwenToggleLabel: 'Enable Qwen Token Plan',
+      settingsMomaToggleLabel: 'Enable China Mobile Token Plan',
       settingsQwenCredentialLabel: 'Qwen credential',
       settingsQwenCredentialPlaceholder: 'Enter the Qwen model API key',
       settingsQwenHint: 'Usage comes from the official Qwen CLI login. Enter the Qwen model API key from DSH (reference QWEN_TOKEN_PLAN_CN_API_KEY) to show the card; when left blank, the Qwen key in the model configuration is used. The actual query needs a Qwen CLI login (qianwen login) in the usage panel.',
@@ -279,7 +283,7 @@ window.__ModuleLoader__.load({
 .dshu-mask { position: absolute; inset: 0; background: var(--dsw-alias-bg-mask-1, var(--dsw-alias-bg-base)); backdrop-filter: var(--dsw-mask-blur); opacity: 0.9; }
 /* Opaque panel: the menu-fill token is a translucent surface (e.g. #f8f9faf0), so paint the raised
    layer over the base colour instead of reusing it. */
-.dshu-dialog { position: relative; z-index: 1; width: min(92vw, 620px); max-height: 80vh; overflow: auto; box-sizing: border-box;
+.dshu-dialog { position: relative; z-index: 1; width: min(92vw, 620px); max-height: 90vh; overflow: auto; box-sizing: border-box;
   background-color: var(--dsw-alias-bg-base);
   background-image: linear-gradient(var(--dsw-alias-bg-layer-1), var(--dsw-alias-bg-layer-1));
   border: 1px solid var(--dsw-alias-border-l2);
@@ -382,7 +386,7 @@ window.__ModuleLoader__.load({
 .dshu-muted { font-size: 13px; color: var(--dsw-alias-label-tertiary, var(--dsw-alias-label-secondary)); }
 .dshu-error { font-size: 12px; color: var(--dsw-alias-state-error-primary); margin-top: 8px; word-break: break-all; }
 @media (max-width: 640px) {
-  .dshu-dialog { width: 96vw; max-height: 85vh; }
+  .dshu-dialog { width: 96vw; max-height: 92vh; }
   .dshu-pct { font-size: 22px; }
 }
 `;
@@ -501,6 +505,57 @@ window.__ModuleLoader__.load({
       return true;
     }
 
+    function distributeMasonry(heights, columnCount, gap) {
+      const count = heights.length;
+      if (count === 0) return [];
+      if (columnCount <= 1 || count === 1) {
+        return [Array.from({ length: count }, (_, index) => index)];
+      }
+      // The usage dialog is at most two columns. Trying every partition is
+      // tiny (four cards = eight masks) and minimizes the tallest column,
+      // which is what actually decides whether the dialog needs to scroll.
+      if (columnCount === 2 && count <= 12) {
+        let best = null;
+        const assignments = 1 << (count - 1);
+        for (let mask = 0; mask < assignments; mask += 1) {
+          const columns = [[0], []];
+          const totals = [heights[0], 0];
+          for (let index = 1; index < count; index += 1) {
+            const target = mask & (1 << (index - 1)) ? 0 : 1;
+            totals[target] += heights[index] + (columns[target].length > 0 ? gap : 0);
+            columns[target].push(index);
+          }
+          if (columns[1].length === 0) continue;
+          const maxHeight = Math.max(totals[0], totals[1]);
+          const difference = Math.abs(totals[0] - totals[1]);
+          const firstSecond = columns[1][0];
+          if (!best
+            || maxHeight < best.maxHeight - 1e-6
+            || (Math.abs(maxHeight - best.maxHeight) <= 1e-6 && difference < best.difference - 1e-6)
+            || (Math.abs(maxHeight - best.maxHeight) <= 1e-6
+              && Math.abs(difference - best.difference) <= 1e-6
+              && firstSecond < best.firstSecond)) {
+            best = { columns, maxHeight, difference, firstSecond };
+          }
+        }
+        if (best) return best.columns;
+      }
+      const columns = Array.from({ length: columnCount }, () => []);
+      const totals = new Array(columnCount).fill(0);
+      const order = heights.map((_, index) => index)
+        .sort((left, right) => heights[right] - heights[left]);
+      for (const index of order) {
+        let target = 0;
+        for (let column = 1; column < columnCount; column += 1) {
+          if (totals[column] < totals[target]) target = column;
+        }
+        totals[target] += heights[index] + (columns[target].length > 0 ? gap : 0);
+        columns[target].push(index);
+      }
+      for (const column of columns) column.sort((left, right) => left - right);
+      return columns;
+    }
+
     function masonryWidth(container) {
       const dialog = container.closest?.('.dshu-dialog');
       if (dialog) {
@@ -539,16 +594,7 @@ window.__ModuleLoader__.load({
             return node ? node.getBoundingClientRect().height : 0;
           });
           if (heights.every((height) => height <= 0)) return;
-          const columns = Array.from({ length: columnCount }, () => []);
-          const totals = new Array(columnCount).fill(0);
-          for (let index = 0; index < heights.length; index += 1) {
-            let target = 0;
-            for (let column = 1; column < columnCount; column += 1) {
-              if (totals[column] < totals[target]) target = column;
-            }
-            totals[target] += heights[index] + (columns[target].length > 0 ? gap : 0);
-            columns[target].push(index);
-          }
+          const columns = distributeMasonry(heights, columnCount, gap);
           if (!sameMasonryLayout(layoutRef.current, columns)) {
             layoutRef.current = columns;
             setLayout(columns);
@@ -1211,7 +1257,7 @@ window.__ModuleLoader__.load({
         const titleId = `dshu-settings-${cardId}-title`;
         return h('section', { key: cardId, className: 'dshu-card', 'aria-labelledby': titleId },
           h('h3', { id: titleId, className: 'dshu-card-name dshu-settings-card-name' },
-            h('span', { className: 'dshu-dot', style: { '--dshu-level': dotLevel }, 'aria-hidden': 'true' }),
+            dotLevel && h('span', { className: 'dshu-dot', style: { '--dshu-level': dotLevel }, 'aria-hidden': 'true' }),
             title),
           h('form', {
             onSubmit: (event) => {
@@ -1348,6 +1394,13 @@ window.__ModuleLoader__.load({
       ];
 
       const momaFields = [
+        h(SettingsToggleField, {
+          key: 'momaEnabled',
+          label: t('settingsMomaToggleLabel'),
+          checked: draft.momaEnabled,
+          disabled: busy.moma != null,
+          onChange: (event) => updateConfig('momaEnabled', event.target.checked),
+        }),
         credentialRow(MOMA_ACCESS_KEY_REF, 'momaAccessKeyPlaceholder', busy.moma != null),
         credentialRow(MOMA_SECRET_KEY_REF, 'momaSecretKeyPlaceholder', busy.moma != null),
         credentialStatus([MOMA_ACCESS_KEY_REF, MOMA_SECRET_KEY_REF]),
@@ -1394,11 +1447,12 @@ window.__ModuleLoader__.load({
           deepseekFields, DEEPSEEK_CONFIG_FIELDS, [DEEPSEEK_ACCESS_KEY_REF], {}, t('settingsDeepSeekHint')),
         card('qwen', t('qwen'), providerDot(draft.qwenEnabled, [QWEN_TOKEN_PLAN_KEY_REF]),
           qwenFields, QWEN_CONFIG_FIELDS, [QWEN_TOKEN_PLAN_KEY_REF], {}, t('settingsQwenHint')),
-        card('moma', t('moma'), groupState([MOMA_ACCESS_KEY_REF, MOMA_SECRET_KEY_REF]).configured
+        card('moma', t('moma'), draft.momaEnabled
+          && groupState([MOMA_ACCESS_KEY_REF, MOMA_SECRET_KEY_REF]).configured
           ? 'var(--dsw-alias-state-success-primary)' : 'var(--dsw-alias-state-idle-primary)',
-          momaFields, [], [MOMA_ACCESS_KEY_REF, MOMA_SECRET_KEY_REF],
+          momaFields, MOMA_CONFIG_FIELDS, [MOMA_ACCESS_KEY_REF, MOMA_SECRET_KEY_REF],
           { requireAllCredentials: true, clearable: true }, t('momaSettingsHint')),
-        card('general', t('settingsGeneral'), 'var(--dsw-alias-state-idle-primary)',
+        card('general', t('settingsGeneral'), null,
           generalFields, GENERAL_CONFIG_FIELDS, [], {}, null));
     }
 

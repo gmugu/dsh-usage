@@ -19,6 +19,7 @@ export const Config = z.object({
   zhipuEndpoint: volatileField(z.string().default('https://open.bigmodel.cn').description('智谱站点地址')),
   deepseekEnabled: volatileField(z.boolean().default(true).description('启用 DeepSeek 余额（需配置 DeepSeek 凭据）')),
   qwenEnabled: volatileField(z.boolean().default(true).description('启用千问 Token Plan 用量（数据来自官方千问 CLI 的登录态）')),
+  momaEnabled: volatileField(z.boolean().default(true).description('启用移动云 Token Plan 额度（需配置移动云 AK/SK）')),
   refreshMinutes: volatileField(z.number().default(5).description('后台刷新间隔（分钟）')),
   warnRemainingPct: volatileField(z.number().default(20).description('剩余百分比低于该值时进度条转警示色')),
 });
@@ -409,6 +410,7 @@ export function apply(ctx, rawConfig) {
 
   /** Mobile Cloud MoMA team Token Plan: instance totals/expiry plus per-API-key usage. */
   async function refreshMoma() {
+    if (!config.momaEnabled) { state.moma = null; return; }
     const [accessKey, secretKey] = await Promise.all([
       resolveCredentialValue(MOMA_ACCESS_KEY_REF),
       resolveCredentialValue(MOMA_SECRET_KEY_REF),

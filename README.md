@@ -8,7 +8,7 @@
 - **DeepSeek**：账户余额（含赠送/充值构成）；未配置 DeepSeek 凭据时整卡隐藏，绝不显示伪造的 0
 - **千问 Token Plan**：总积分 / 剩余积分、订阅到期时间与席位明细
 - **移动云 Token Plan**：团队版套餐总额度、剩余额度、订阅到期时间，以及各 API Key 的已用量；未配置移动云 AK/SK 时整卡隐藏
-- 卡片按自身内容高度自适应排列（不拉伸等高），移动端窄屏自动单列；明暗主题跟随宿主；界面文案中英双语
+- 卡片按自身内容高度自适应排列，并在两列间按高度重新平衡以尽量减少滚动（不拉伸等高）；移动端窄屏自动单列；明暗主题跟随宿主；界面文案中英双语
 
 ## 安装
 
@@ -39,6 +39,7 @@ dsh plugin --profile <你的profile> remove dsh-usage
 | `refreshMinutes` | `5` | 后台刷新间隔（分钟） |
 | `warnRemainingPct` | `20` | 剩余百分比低于该值时进度条转错误色 |
 | `qwenEnabled` | `true` | 启用千问 Token Plan 用量（数据来自官方千问 CLI 的登录态） |
+| `momaEnabled` | `true` | 启用移动云 Token Plan 用量（需配置移动云 AK/SK） |
 
 | 凭据引用名 | 用途 |
 |---|---|
@@ -82,6 +83,8 @@ qianwen login
 - `GET /api/openapi-maas/model/token-plan/team/apikey/usage`：各 API Key 的已用量
 
 在移动云控制台创建 AccessKey ID / Secret 后，到 **设置 → 用量统计** 页面填写并保存即可（两个字段都要填）。凭据写入 DSH 本机凭据库的 `MOMA_ACCESS_KEY` / `MOMA_SECRET_KEY`，保存后不会回显；也可以直接通过同名 DSH 凭据或环境变量提供（页面会显示已配置）。页面上的清除按钮只移除本机凭据库里的值。
+
+移动云卡片在设置页有“启用移动云 Token Plan”开关；关闭后不请求移动云接口并隐藏卡片，已保存的 AK/SK 会保留。
 
 卡片会自动查询账号下全部团队版实例。接口的 `mode` 为 `MT` 时按移动 Token（MT）显示，否则按 Token 显示。卡片以实例接口的总额度 / 余量为准，API Key 明细展示各 Key 的已用量。如果移动云返回“需要主账号才能进行此操作”，请改用主账号创建的 AccessKey。
 
