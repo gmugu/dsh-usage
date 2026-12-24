@@ -1,30 +1,59 @@
-/** Host half: fetch DeepSeek balance + Zhipu Code Plan quota + Qwen Token Plan, serve one JSON endpoint. */
+/** Host half: fetch DeepSeek balance + Zhipu/Qwen/China Mobile token-plan quotas, serve one JSON endpoint. */
 import { execFile, spawn } from 'node:child_process';
+import { createHash, createHmac, randomUUID } from 'node:crypto';
 import { readFile, access } from 'node:fs/promises';
 import { join } from 'node:path';
 import z from '@deepseek-ai/schemastery';
 
 export const inject = ['webServer', 'credentials'];
 
+// DSH 0.3 exposes volatile fields through settings forms; older schemastery builds
+// simply keep the plain value so the panel still loads there.
+const volatileField = (schema) => (typeof schema?.volatile === 'function' ? schema.volatile() : schema);
+
 export const Config = z.object({
-  zhipuEnabled: z.boolean().default(true).description('启用智谱 Code Plan 额度（未配置智谱凭据时不显示该卡）'),
-  zhipuApiKey: z.string().default('').description('智谱 API Key（团队套餐 Key，留空则自动复用 DSH 已配置的智谱凭据）'),
-  zhipuCredentialRef: z.string().default('ZAI_CODING_CN_API_KEY').description('自动模式的智谱凭据引用名'),
-  zhipuType: z.number().default(2).description('套餐类型：1=个人，2=团队'),
-  zhipuOrganization: z.string().default('').description('bigmodel-organization 请求头，如 org-xxxx'),
-  zhipuProject: z.string().default('').description('bigmodel-project 请求头，如 proj-xxxx'),
-  zhipuEndpoint: z.string().default('https://open.bigmodel.cn').description('智谱站点地址'),
-  deepseekEnabled: z.boolean().default(true).description('启用 DeepSeek 余额（未配置 DeepSeek 凭据时不显示该卡）'),
-  deepseekApiKey: z.string().default('').description('手动填写的 DeepSeek API Key（留空则自动复用 DSH 已配置的 DeepSeek 凭据）'),
-  deepseekCredentialRef: z.string().default('DEEPSEEK_API_KEY').description('自动模式的凭据引用名'),
-  qwenEnabled: z.boolean().default(true).description('启用千问 Token Plan 用量（数据来自官方千问 CLI 的登录态）'),
-  qwenCredentialRef: z.string().default('QWEN_TOKEN_PLAN_CN_API_KEY').description('DSH 中该套餐的凭据引用名；未配置则隐藏千问卡'),
-  refreshMinutes: z.number().default(5).description('后台刷新间隔（分钟）'),
-  warnRemainingPct: z.number().default(20).description('剩余百分比低于该值时进度条转警示色'),
+  zhipuEnabled: volatileField(z.boolean().default(true).description('启用智谱 Code Plan 额度（需配置智谱凭据）')),
+  zhipuType: volatileField(z.number().default(2).description('套餐类型：1=个人，2=团队')),
+  zhipuOrganization: volatileField(z.string().default('').description('bigmodel-organization 请求头，如 org-xxxx')),
+  zhipuProject: volatileField(z.string().default('').description('bigmodel-project 请求头，如 proj-xxxx')),
+  zhipuEndpoint: volatileField(z.string().default('https://open.bigmodel.cn').description('智谱站点地址')),
+  deepseekEnabled: volatileField(z.boolean().default(true).description('启用 DeepSeek 余额（需配置 DeepSeek 凭据）')),
+  qwenEnabled: volatileField(z.boolean().default(true).description('启用千问 Token Plan 用量（数据来自官方千问 CLI 的登录态）')),
+  refreshMinutes: volatileField(z.number().default(5).description('后台刷新间隔（分钟）')),
+  warnRemainingPct: volatileField(z.number().default(20).description('剩余百分比低于该值时进度条转警示色')),
 });
 
 const ZHIPU_WINDOW_KINDS = { 3: 'hours', 6: 'week' };
 const QWEN_CLI_PACKAGE = '@qianwenai/qianwen-cli';
+const MOMA_ENDPOINT = 'https://ecloud.10086.cn';
+const SETTINGS_NAMESPACE = 'dsh-usage';
+const ZHIPU_ACCESS_KEY_REF = 'ZAI_CODING_CN_API_KEY';
+const DEEPSEEK_ACCESS_KEY_REF = 'DEEPSEEK_API_KEY';
+const QWEN_TOKEN_PLAN_KEY_REF = 'QWEN_TOKEN_PLAN_CN_API_KEY';
+const MOMA_ACCESS_KEY_REF = 'MOMA_ACCESS_KEY';
+const MOMA_SECRET_KEY_REF = 'MOMA_SECRET_KEY';
+const PI_AI_MODEL_PACKAGE = '@deepseek-ai/dsh-llm-pi-ai';
+const DEEPSEEK_MODEL_PACKAGE = '@deepseek-ai/dsh-llm-deepseek-api-key';
+const PROVIDER_FIXED_REFS = Object.freeze({
+  zhipu: ZHIPU_ACCESS_KEY_REF,
+  deepseek: DEEPSEEK_ACCESS_KEY_REF,
+  qwen: QWEN_TOKEN_PLAN_KEY_REF,
+});
+// pi-ai profile `apiKeyEnv` names are normally explicit. When a profile omits
+// one, these are the catalog environment names it would discover natively.
+const PI_AI_DEFAULT_KEY_REFS = Object.freeze({
+  'zai-coding-cn': ['ZAI_CODING_CN_API_KEY'],
+  zai: ['ZAI_API_KEY'],
+  deepseek: ['DEEPSEEK_API_KEY'],
+  'qwen-token-plan-cn': ['QWEN_TOKEN_PLAN_TEAM_CN_API_KEY', 'QWEN_TOKEN_PLAN_CN_API_KEY'],
+  'qwen-token-plan-individual-cn': ['QWEN_TOKEN_PLAN_INDIVIDUAL_CN_API_KEY', 'QWEN_TOKEN_PLAN_CN_API_KEY'],
+  'qwen-token-plan': ['QWEN_TOKEN_PLAN_TEAM_API_KEY', 'QWEN_TOKEN_PLAN_API_KEY'],
+  'qwen-token-plan-individual': ['QWEN_TOKEN_PLAN_INDIVIDUAL_API_KEY', 'QWEN_TOKEN_PLAN_API_KEY'],
+});
+const MODEL_SETTINGS_NAMESPACES = new Set([
+  'llm-pi-ai', 'llm-deepseek', 'llm-deepseek-api-key',
+  PI_AI_MODEL_PACKAGE, DEEPSEEK_MODEL_PACKAGE, 'models',
+]);
 const CLI_TIMEOUT_MS = 15000;
 const CLI_MAX_BUFFER = 1024 * 1024;
 
@@ -33,11 +62,62 @@ function emptyState() {
     zhipu: null,
     deepseek: null,
     qwen: null,
+    moma: null,
     fetchedAt: null,
   };
 }
 
-export function apply(ctx, config) {
+function momaPercentEncode(value) {
+  return encodeURIComponent(String(value)).replace(/[!'()*]/g, (ch) => '%' + ch.charCodeAt(0).toString(16).toUpperCase());
+}
+
+function momaSignedUrl(method, path, params, accessKey, secretKey) {
+  const timestamp = new Date(Date.now() + 8 * 3600 * 1000).toISOString().replace(/\.\d{3}Z$/, 'Z');
+  const all = {
+    AccessKey: accessKey,
+    SignatureMethod: 'HmacSHA1',
+    SignatureNonce: randomUUID().replace(/-/g, ''),
+    SignatureVersion: 'V2.0',
+    Timestamp: timestamp,
+    ...(params || {}),
+  };
+  const canonical = Object.keys(all).sort()
+    .map((key) => `${momaPercentEncode(key)}=${momaPercentEncode(all[key])}`).join('&');
+  const stringToSign = `${method.toUpperCase()}\n${momaPercentEncode(path)}\n${createHash('sha256').update(canonical).digest('hex')}`;
+  all.Signature = createHmac('sha1', `BC_SIGNATURE&${secretKey}`).update(stringToSign).digest('hex');
+  const query = Object.keys(all).sort()
+    .map((key) => `${momaPercentEncode(key)}=${momaPercentEncode(all[key])}`).join('&');
+  return `${MOMA_ENDPOINT}${path}?${query}`;
+}
+
+function parseMomaTime(value) {
+  if (typeof value === 'number' && Number.isFinite(value)) return value < 1e12 ? value * 1000 : value;
+  if (typeof value === 'string' && value.trim()) {
+    const text = value.trim().replace(' ', 'T');
+    if (/^\d{4}-\d{2}-\d{2}$/.test(text)) return Date.parse(`${text}T00:00:00+08:00`);
+    const hasZone = /(?:[zZ]|[+-]\d{2}:?\d{2})$/.test(text);
+    const parsed = Date.parse(hasZone ? text : `${text}+08:00`);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return null;
+}
+
+function finiteNumber(value) {
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  if (typeof value === 'string' && value.trim() !== '') {
+    const parsed = Number(value);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return null;
+}
+
+export function apply(ctx, rawConfig) {
+  const config = new Proxy(rawConfig || {}, {
+    get(target, prop) {
+      const value = target[prop];
+      return value && typeof value === 'object' && typeof value.get === 'function' ? value.get() : value;
+    },
+  });
   const state = emptyState();
   let inflight = null;
   let lastAttempt = 0;
@@ -61,34 +141,197 @@ export function apply(ctx, config) {
     }
   }
 
-  async function resolveCredential(refName, pattern) {
+  async function resolveCredentialValue(refName) {
+    const name = typeof refName === 'string' ? refName.trim() : '';
+    if (!name) return null;
     try {
-      const resolved = await ctx.credentials.resolve(refName);
-      if (resolved?.value) return resolved.value;
-    } catch {}
+      const resolved = await ctx.credentials.resolve(name);
+      const value = resolved?.value;
+      return typeof value === 'string' && value.trim() ? value.trim() : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function optionalService(name) {
     try {
-      const records = await ctx.credentials.listRecords();
-      for (const entry of records) {
-        if (!pattern.test(String(entry.key))) continue;
-        if (entry.kind !== 'api-key') continue;
-        const record = await ctx.credentials.readRecord(entry.key);
-        if (record?.kind === 'api-key' && record.key) return record.key;
+      return typeof ctx.get === 'function' ? ctx.get(name) : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  function hostOf(value) {
+    try {
+      return new URL(String(value)).hostname.toLowerCase();
+    } catch {
+      return '';
+    }
+  }
+
+  function readModelSettings() {
+    let descriptors = [];
+    try {
+      const settings = optionalService('settings');
+      descriptors = settings?.describe?.({ redactSecrets: true }) || [];
+    } catch {
+      descriptors = [];
+    }
+    let providers = {};
+    let deepseekRef = null;
+    for (const descriptor of descriptors) {
+      const ns = String(descriptor?.ns || '');
+      const value = descriptor?.value;
+      if (ns === 'llm-pi-ai' && value && typeof value.providers === 'object' && !Array.isArray(value.providers)) {
+        providers = value.providers;
       }
-    } catch {}
-    return null;
+      if ((ns === 'llm-deepseek' || ns === 'llm-deepseek-api-key')
+        && typeof value?.apiKeyEnv === 'string' && !deepseekRef) {
+        deepseekRef = value.apiKeyEnv.trim() || null;
+      }
+    }
+    return { providers, deepseekRef };
+  }
+
+  function addModelCandidate(list, seen, ref, provider) {
+    const value = typeof ref === 'string' ? ref.trim() : '';
+    if (!value) return;
+    const id = `${provider}\u0000${value}`;
+    if (seen.has(id)) return;
+    seen.add(id);
+    list.push({ ref: value, provider });
+  }
+
+  function addRouteCandidates(list, seen, providers, route, allowDefault) {
+    const profile = providers[route];
+    if (!profile || typeof profile !== 'object') return;
+    const explicit = typeof profile.apiKeyEnv === 'string' ? profile.apiKeyEnv.trim() : '';
+    if (explicit) {
+      addModelCandidate(list, seen, explicit, route);
+      return;
+    }
+    if (allowDefault) {
+      for (const ref of PI_AI_DEFAULT_KEY_REFS[route] || []) {
+        addModelCandidate(list, seen, ref, route);
+      }
+    }
+  }
+
+  function modelKeyCandidates(kind, modelSettings) {
+    const providers = modelSettings?.providers || {};
+    const list = [];
+    const seen = new Set();
+    if (kind === 'zhipu') {
+      const endpointHost = hostOf(config.zhipuEndpoint || 'https://open.bigmodel.cn');
+      const preferred = endpointHost === 'api.z.ai' || endpointHost.endsWith('.z.ai') ? 'zai' : 'zai-coding-cn';
+      const order = preferred === 'zai' ? ['zai', 'zai-coding-cn'] : ['zai-coding-cn', 'zai'];
+      for (const route of order) addRouteCandidates(list, seen, providers, route, true);
+      for (const [route, profile] of Object.entries(providers)) {
+        if (order.includes(route) || !profile || typeof profile !== 'object') continue;
+        const host = hostOf(profile.baseURL);
+        const matchesHost = host === 'open.bigmodel.cn' || host.endsWith('.bigmodel.cn')
+          || host === 'api.z.ai' || host.endsWith('.z.ai');
+        if (!matchesHost) continue;
+        const explicit = typeof profile.apiKeyEnv === 'string' ? profile.apiKeyEnv.trim() : '';
+        if (explicit) addModelCandidate(list, seen, explicit, route);
+      }
+      return list;
+    }
+    if (kind === 'deepseek') {
+      if (modelSettings?.deepseekRef) {
+        addModelCandidate(list, seen, modelSettings.deepseekRef, 'deepseek-official');
+      }
+      addRouteCandidates(list, seen, providers, 'deepseek', true);
+      for (const [route, profile] of Object.entries(providers)) {
+        if (route === 'deepseek' || !profile || typeof profile !== 'object') continue;
+        const host = hostOf(profile.baseURL);
+        if (!(host === 'api.deepseek.com' || host.endsWith('.deepseek.com'))) continue;
+        const explicit = typeof profile.apiKeyEnv === 'string' ? profile.apiKeyEnv.trim() : '';
+        if (explicit) addModelCandidate(list, seen, explicit, route);
+      }
+      return list;
+    }
+    if (kind === 'qwen') {
+      const order = ['qwen-token-plan-cn', 'qwen-token-plan-individual-cn'];
+      for (const route of order) addRouteCandidates(list, seen, providers, route, true);
+      for (const [route, profile] of Object.entries(providers)) {
+        if (order.includes(route) || !profile || typeof profile !== 'object') continue;
+        const host = hostOf(profile.baseURL);
+        const routeMatch = /^qwen-token-plan(?:-|$)/i.test(route);
+        const hostMatch = host === 'token-plan.maas.qianwenaiapi.com' || host === 'token-plan.maas.qwencloudapi.com';
+        if (!routeMatch && !hostMatch) continue;
+        const explicit = typeof profile.apiKeyEnv === 'string' ? profile.apiKeyEnv.trim() : '';
+        if (explicit) {
+          addModelCandidate(list, seen, explicit, route);
+        } else {
+          for (const ref of PI_AI_DEFAULT_KEY_REFS[route] || []) {
+            addModelCandidate(list, seen, ref, route);
+          }
+        }
+      }
+      return list;
+    }
+    return list;
+  }
+
+  async function resolveProviderCredential(kind, modelSettings) {
+    const fixedRef = PROVIDER_FIXED_REFS[kind];
+    const model = modelSettings || readModelSettings();
+    const candidates = modelKeyCandidates(kind, model);
+    if (fixedRef) {
+      const fixedKey = await resolveCredentialValue(fixedRef);
+      if (fixedKey) {
+        const shared = candidates.find((candidate) => candidate.ref === fixedRef);
+        return {
+          key: fixedKey,
+          source: shared ? 'model' : 'plugin',
+          ref: fixedRef,
+          modelProvider: shared ? shared.provider : null,
+        };
+      }
+    }
+    for (const candidate of candidates) {
+      if (candidate.ref === fixedRef) continue;
+      const key = await resolveCredentialValue(candidate.ref);
+      if (key) {
+        return { key, source: 'model', ref: candidate.ref, modelProvider: candidate.provider };
+      }
+    }
+    return { key: null, source: null, ref: null, modelProvider: null };
+  }
+
+  async function collectProviderCredentialStatus() {
+    const kinds = ['zhipu', 'deepseek', 'qwen'];
+    const modelSettings = readModelSettings();
+    const entries = await Promise.all(kinds.map(async (kind) => {
+      try {
+        const resolved = await resolveProviderCredential(kind, modelSettings);
+        return [kind, {
+          configured: Boolean(resolved.key),
+          source: resolved.source,
+          modelProvider: resolved.modelProvider,
+        }];
+      } catch {
+        return [kind, { configured: false, source: null, modelProvider: null }];
+      }
+    }));
+    return Object.fromEntries(entries);
   }
 
   async function refreshZhipu() {
     if (!config.zhipuEnabled) { state.zhipu = null; return; }
-    const key = config.zhipuApiKey
-      || await resolveCredential(config.zhipuCredentialRef || 'ZAI_CODING_CN_API_KEY', /zai|zhipu|bigmodel|glm/i);
+    const { key } = await resolveProviderCredential('zhipu');
     if (!key) { state.zhipu = null; return; }
     if (!state.zhipu) state.zhipu = { configured: true, windows: [], error: null };
     state.zhipu.configured = true;
     const headers = { Authorization: key, 'User-Agent': 'Mozilla/5.0 (DSH usage plugin)' };
-    if (config.zhipuOrganization) headers['bigmodel-organization'] = config.zhipuOrganization;
-    if (config.zhipuProject) headers['bigmodel-project'] = config.zhipuProject;
-    const url = `${config.zhipuEndpoint.replace(/\/$/, '')}/api/monitor/usage/quota/limit?type=${config.zhipuType}`;
+    const zhipuType = Number(config.zhipuType) === 1 ? 1 : 2;
+    if (zhipuType === 2) {
+      if (config.zhipuOrganization) headers['bigmodel-organization'] = config.zhipuOrganization;
+      if (config.zhipuProject) headers['bigmodel-project'] = config.zhipuProject;
+    }
+    const endpoint = String(config.zhipuEndpoint || 'https://open.bigmodel.cn').replace(/\/$/, '');
+    const url = `${endpoint}/api/monitor/usage/quota/limit?type=${zhipuType}`;
     const body = await fetchJson(url, headers);
     if (body && body.success === false) {
       throw new Error(typeof body.message === 'string' ? body.message : '接口返回失败');
@@ -119,8 +362,7 @@ export function apply(ctx, config) {
 
   async function refreshDeepSeek() {
     if (!config.deepseekEnabled) { state.deepseek = null; return; }
-    const key = config.deepseekApiKey
-      || await resolveCredential(config.deepseekCredentialRef || 'DEEPSEEK_API_KEY', /deepseek/i);
+    const { key } = await resolveProviderCredential('deepseek');
     if (!key) { state.deepseek = null; return; }
     if (!state.deepseek) state.deepseek = { configured: true, balances: [], error: null };
     state.deepseek.configured = true;
@@ -140,6 +382,124 @@ export function apply(ctx, config) {
       : [];
     state.deepseek.balances = balances;
     state.deepseek.error = null;
+  }
+
+  async function fetchMoma(path, params, accessKey, secretKey) {
+    const url = momaSignedUrl('GET', path, params, accessKey, secretKey);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 15000);
+    try {
+      const res = await fetch(url, {
+        headers: { accept: 'application/json' },
+        signal: controller.signal,
+      });
+      const text = await res.text();
+      let body = null;
+      try { body = text ? JSON.parse(text) : null; } catch {}
+      if (!body || typeof body !== 'object') throw new Error('接口返回格式异常');
+      if (!res.ok || body.state !== 'OK') {
+        const detail = body.errorMessage || body.message || body.errorCode;
+        throw new Error(detail ? String(detail) : `HTTP ${res.status}`);
+      }
+      return body.body;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /** Mobile Cloud MoMA team Token Plan: instance totals/expiry plus per-API-key usage. */
+  async function refreshMoma() {
+    const [accessKey, secretKey] = await Promise.all([
+      resolveCredentialValue(MOMA_ACCESS_KEY_REF),
+      resolveCredentialValue(MOMA_SECRET_KEY_REF),
+    ]);
+    if (!accessKey || !secretKey) { state.moma = null; return; }
+    if (!state.moma) state.moma = { configured: true, instances: [], error: null };
+    state.moma.configured = true;
+
+    const [usageResult, keyResult] = await Promise.allSettled([
+      fetchMoma('/api/openapi-maas/model/token-plan/team/instance/usage', {}, accessKey, secretKey),
+      fetchMoma('/api/openapi-maas/model/token-plan/team/apikey/usage', {}, accessKey, secretKey),
+    ]);
+    if (usageResult.status === 'rejected') throw usageResult.reason;
+    const usageBody = usageResult.value;
+    const keyError = keyResult.status === 'rejected' ? keyResult.reason : null;
+    const keyBody = keyResult.status === 'fulfilled' ? keyResult.value : [];
+    const usageRows = Array.isArray(usageBody) ? usageBody : [];
+    const keyRows = Array.isArray(keyBody) ? keyBody : [];
+
+    const keysByInstance = new Map();
+    for (const row of keyRows) {
+      if (!row || typeof row !== 'object') continue;
+      const rowInstanceId = row.instanceId == null ? '' : String(row.instanceId);
+      if (!rowInstanceId) continue;
+      let keys = keysByInstance.get(rowInstanceId);
+      if (!keys) { keys = []; keysByInstance.set(rowInstanceId, keys); }
+      const maxTokens = finiteNumber(row.maxTokens);
+      const usedTokens = finiteNumber(row.usedTokens);
+      const remainTokens = finiteNumber(row.remainTokens);
+      let remainingPct = null;
+      if (maxTokens != null && maxTokens > 0) {
+        const remaining = remainTokens != null ? remainTokens
+          : usedTokens != null ? maxTokens - usedTokens : null;
+        if (remaining != null) {
+          remainingPct = Math.max(0, Math.min(100, (remaining / maxTokens) * 100));
+        }
+      }
+      keys.push({
+        id: row.apikeyId == null ? '' : String(row.apikeyId),
+        name: row.apikeyName == null ? '' : String(row.apikeyName),
+        mode: row.mode == null ? '' : String(row.mode),
+        status: row.status == null ? '' : String(row.status),
+        usedTokens,
+        maxTokens,
+        remainingPct,
+      });
+    }
+    for (const keys of keysByInstance.values()) {
+      keys.sort((a, b) => (b.usedTokens ?? 0) - (a.usedTokens ?? 0) || a.name.localeCompare(b.name));
+    }
+
+    const instances = [];
+    const seenInstances = new Set();
+    for (const row of usageRows) {
+      if (!row || typeof row !== 'object') continue;
+      const rowInstanceId = row.instanceId == null ? '' : String(row.instanceId);
+      if (!rowInstanceId) continue;
+      seenInstances.add(rowInstanceId);
+      const total = finiteNumber(row.totalAmount);
+      const used = finiteNumber(row.usedAmount);
+      let remain = finiteNumber(row.remainAmount);
+      if (remain == null && total != null && used != null) remain = total - used;
+      const remainingPct = total != null && total > 0 && remain != null
+        ? Math.max(0, Math.min(100, (remain / total) * 100))
+        : null;
+      instances.push({
+        instanceId: rowInstanceId,
+        mode: row.mode == null ? '' : String(row.mode),
+        total,
+        used,
+        remain,
+        remainingPct,
+        expireAt: parseMomaTime(row.expireTime),
+        keys: keysByInstance.get(rowInstanceId) || [],
+      });
+    }
+    for (const [rowInstanceId, keys] of keysByInstance) {
+      if (seenInstances.has(rowInstanceId)) continue;
+      instances.push({
+        instanceId: rowInstanceId,
+        mode: keys[0]?.mode ?? '',
+        total: null,
+        used: null,
+        remain: null,
+        remainingPct: null,
+        expireAt: null,
+        keys,
+      });
+    }
+    state.moma.instances = instances;
+    state.moma.error = keyError ? String(keyError?.message || keyError) : null;
   }
 
   /** Locate the qianwen CLI package's Node entry under an absolute PATH directory (no .cmd/.ps1 shims). */
@@ -210,7 +570,7 @@ export function apply(ctx, config) {
 
   async function refreshQwen() {
     if (!config.qwenEnabled) { state.qwen = null; return; }
-    const credential = await resolveCredential(config.qwenCredentialRef || 'QWEN_TOKEN_PLAN_CN_API_KEY', /qwen|token.?plan|dashscope/i);
+    const { key: credential } = await resolveProviderCredential('qwen');
     if (!credential) { state.qwen = null; return; }
     if (!state.qwen) state.qwen = { error: null };
     const entry = await findQwenCli();
@@ -296,6 +656,9 @@ export function apply(ctx, config) {
     tasks.push(refreshQwen().catch((error) => {
       if (state.qwen && typeof state.qwen.error === 'string') state.qwen.error = 'query-failed';
     }));
+    tasks.push(refreshMoma().catch((error) => {
+      if (state.moma) state.moma.error = String(error?.message || error);
+    }));
     inflight = Promise.all(tasks).then(() => {
       state.fetchedAt = Date.now();
       inflight = null;
@@ -306,10 +669,51 @@ export function apply(ctx, config) {
   }
 
   ctx.effect(() => {
-    const timer = setInterval(() => { void refresh(true); }, Math.max(1, config.refreshMinutes) * 60000);
+    let timer = null;
+    let disposed = false;
+    const schedule = () => {
+      if (disposed) return;
+      if (timer) clearTimeout(timer);
+      const minutes = Math.max(1, Number(config.refreshMinutes) || 5);
+      timer = setTimeout(() => {
+        timer = null;
+        void refresh(true).finally(schedule);
+      }, minutes * 60000);
+    };
+    const off = ctx.on('settings/document-updated', (namespace) => {
+      if (String(namespace) === SETTINGS_NAMESPACE) schedule();
+    });
+    schedule();
     void refresh(true);
-    return () => clearInterval(timer);
+    return () => {
+      disposed = true;
+      if (timer) clearTimeout(timer);
+      if (typeof off === 'function') off();
+    };
   }, 'dsh-usage: refresh timer');
+
+  ctx.effect(() => {
+    let timer = null;
+    const scheduleRefresh = () => {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        timer = null;
+        void refresh(true);
+      }, 300);
+    };
+    const offReference = ctx.on('credentials/reference-updated', scheduleRefresh);
+    const offRecord = ctx.on('credentials/record-updated', scheduleRefresh);
+    const offSettings = ctx.on('settings/document-updated', (namespace) => {
+      const name = String(namespace || '');
+      if (MODEL_SETTINGS_NAMESPACES.has(name) || name.startsWith('llm-')) scheduleRefresh();
+    });
+    return () => {
+      if (timer) clearTimeout(timer);
+      if (typeof offReference === 'function') offReference();
+      if (typeof offRecord === 'function') offRecord();
+      if (typeof offSettings === 'function') offSettings();
+    };
+  }, 'dsh-usage: credential refresh');
 
   /** Qwen CLI device-flow login driven from the popup: init → user authorizes in browser → background poll completes. */
   let qwenLogin = null;
@@ -391,6 +795,16 @@ export function apply(ctx, config) {
 
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact',
+    path: '/dsh-usage/provider-credentials',
+    handler: async (req, res) => {
+      const status = await collectProviderCredentialStatus();
+      res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+      res.end(JSON.stringify(status));
+    },
+  }), 'dsh-usage: provider credentials route');
+
+  ctx.effect(() => ctx.webServer.register({
+    kind: 'exact',
     path: '/dsh-usage/quota',
     handler: async (req, res) => {
       try {
@@ -403,10 +817,12 @@ export function apply(ctx, config) {
         zhipu: state.zhipu ? { ...state.zhipu } : null,
         deepseek: state.deepseek ? { ...state.deepseek } : null,
         qwen: state.qwen ? { ...state.qwen } : null,
+        moma: state.moma ? { ...state.moma } : null,
         qwenLogin,
         fetchedAt: state.fetchedAt,
         thresholds: { warnRemainingPct: config.warnRemainingPct },
       }));
     },
   }), 'dsh-usage: quota route');
+
 }
