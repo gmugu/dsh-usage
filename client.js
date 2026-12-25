@@ -17,9 +17,10 @@ window.__ModuleLoader__.load({
     const QWEN_TOKEN_PLAN_KEY_REF = 'QWEN_TOKEN_PLAN_CN_API_KEY';
     const MOMA_ACCESS_KEY_REF = 'MOMA_ACCESS_KEY';
     const MOMA_SECRET_KEY_REF = 'MOMA_SECRET_KEY';
+    const USAGE_SMTP_PASSWORD_REF = 'USAGE_SMTP_PASSWORD';
     const CREDENTIAL_REFS = Object.freeze([
       ZHIPU_ACCESS_KEY_REF, DEEPSEEK_ACCESS_KEY_REF, QWEN_TOKEN_PLAN_KEY_REF,
-      MOMA_ACCESS_KEY_REF, MOMA_SECRET_KEY_REF,
+      MOMA_ACCESS_KEY_REF, MOMA_SECRET_KEY_REF, USAGE_SMTP_PASSWORD_REF,
     ]);
     const PROVIDER_BY_REF = Object.freeze({
       [ZHIPU_ACCESS_KEY_REF]: 'zhipu',
@@ -37,14 +38,36 @@ window.__ModuleLoader__.load({
       momaEnabled: true,
       refreshMinutes: 5,
       warnRemainingPct: 20,
+      zhipuNotifyEnabled: false,
+      zhipuNotifyThresholdPct: 20,
+      deepseekNotifyEnabled: false,
+      deepseekNotifyThreshold: 10,
+      deepseekNotifyCurrency: 'CNY',
+      qwenNotifyEnabled: false,
+      qwenNotifyThresholdPct: 20,
+      momaNotifyEnabled: false,
+      momaNotifyThresholdPct: 20,
+      smtpHost: '',
+      smtpPort: 465,
+      smtpSecurity: 'tls',
+      smtpUsername: '',
+      smtpFrom: '',
+      smtpTo: '',
     });
     const ZHIPU_CONFIG_FIELDS = Object.freeze([
       'zhipuEnabled', 'zhipuType', 'zhipuOrganization', 'zhipuProject', 'zhipuEndpoint',
+      'zhipuNotifyEnabled', 'zhipuNotifyThresholdPct',
     ]);
-    const DEEPSEEK_CONFIG_FIELDS = Object.freeze(['deepseekEnabled']);
-    const QWEN_CONFIG_FIELDS = Object.freeze(['qwenEnabled']);
-    const MOMA_CONFIG_FIELDS = Object.freeze(['momaEnabled']);
+    const DEEPSEEK_CONFIG_FIELDS = Object.freeze([
+      'deepseekEnabled', 'deepseekNotifyEnabled', 'deepseekNotifyThreshold', 'deepseekNotifyCurrency',
+    ]);
+    const QWEN_CONFIG_FIELDS = Object.freeze(['qwenEnabled', 'qwenNotifyEnabled', 'qwenNotifyThresholdPct']);
+    const MOMA_CONFIG_FIELDS = Object.freeze(['momaEnabled', 'momaNotifyEnabled', 'momaNotifyThresholdPct']);
     const GENERAL_CONFIG_FIELDS = Object.freeze(['refreshMinutes', 'warnRemainingPct']);
+    const EMAIL_CONFIG_FIELDS = Object.freeze([
+      'smtpHost', 'smtpPort', 'smtpSecurity', 'smtpUsername', 'smtpFrom', 'smtpTo',
+    ]);
+    const SMTP_SECURITY_VALUES = Object.freeze(['tls', 'starttls', 'none']);
     function isModelSettingsNamespace(namespace) {
       const name = String(namespace || '');
       return name === 'models' || name.startsWith('llm-');
@@ -54,7 +77,28 @@ window.__ModuleLoader__.load({
       zhipuEndpoint: 'settingsZhipuEndpointLabel',
       refreshMinutes: 'settingsRefreshLabel',
       warnRemainingPct: 'settingsWarnLabel',
+      zhipuNotifyThresholdPct: 'settingsQuotaNotifyThresholdLabel',
+      qwenNotifyThresholdPct: 'settingsQuotaNotifyThresholdLabel',
+      momaNotifyThresholdPct: 'settingsQuotaNotifyThresholdLabel',
+      deepseekNotifyThreshold: 'settingsDeepseekNotifyThresholdLabel',
+      deepseekNotifyCurrency: 'settingsDeepseekNotifyCurrencyLabel',
+      smtpHost: 'settingsSmtpHostLabel',
+      smtpPort: 'settingsSmtpPortLabel',
+      smtpSecurity: 'settingsSmtpSecurityLabel',
+      smtpUsername: 'settingsSmtpUsernameLabel',
+      smtpFrom: 'settingsSmtpFromLabel',
+      smtpTo: 'settingsSmtpToLabel',
     });
+    function parseMailbox(value) {
+      const text = String(value ?? '').trim();
+      if (!text) return null;
+      const angle = text.match(/<([^<>]+)>\s*$/);
+      const address = (angle ? angle[1] : text).trim();
+      return /^[^\s@<>]+@[^\s@<>]+$/.test(address) ? address : null;
+    }
+    function parseMailboxList(value) {
+      return String(value ?? '').split(/[,;]+/).map((part) => part.trim()).filter(Boolean);
+    }
 
     const zh = {
       panel: '用量统计',
@@ -108,10 +152,10 @@ window.__ModuleLoader__.load({
       momaMainAccountRequired: '需要主账号才能查询，请使用主账号的 AK/SK',
       momaUnitMt: 'MT',
       momaUnitTokens: 'Token',
-      settingsDesc: '在这里配置各供应商的 API Key、套餐参数与刷新设置。API Key 保存在 DSH 本机凭据库，保存后不会回显；未单独配置时自动复用模型配置中的对应 Key。',
+      settingsDesc: '在这里配置各供应商的 API Key、套餐参数、邮件通知与刷新设置。',
       settingsGeneral: '通用',
       settingsRefreshLabel: '后台刷新间隔（分钟）',
-      settingsWarnLabel: '低额度警示阈值（%）',
+      settingsWarnLabel: '进度条低额度变色阈值（%）',
       settingsZhipuToggleLabel: '启用智谱 Code Plan',
       settingsZhipuTypeLabel: '套餐类型',
       settingsZhipuTypePersonal: '个人',
@@ -124,15 +168,43 @@ window.__ModuleLoader__.load({
       settingsZhipuApiKeyLabel: '智谱 API Key',
       settingsDeepSeekApiKeyLabel: 'DeepSeek API Key',
       settingsZhipuKeyPlaceholder: '输入智谱 API Key',
-      settingsZhipuHint: '团队套餐需要组织 ID 与项目 ID（可从智谱 Coding Plan 页面请求头获取，见 README）；API Key 保存在 DSH 本机凭据库，未单独填写时自动复用模型配置中的智谱 Key。',
+      settingsZhipuHint: '团队套餐需要组织 ID 与项目 ID（可从智谱 Coding Plan 页面请求头获取，见 README）。',
+      settingsQuotaNotifyLabel: '额度邮件通知',
+      settingsQuotaNotifyThresholdLabel: '通知阈值（剩余 %，0 仅耗尽）',
+      settingsDeepseekNotifyLabel: 'DeepSeek 余额邮件通知',
+      settingsDeepseekNotifyThresholdLabel: '余额通知阈值',
+      settingsDeepseekNotifyCurrencyLabel: '余额币种',
+      settingsEmailTitle: '邮件通知',
+      settingsSmtpHostLabel: 'SMTP 主机',
+      settingsSmtpHostPlaceholder: '如 smtp.qq.com',
+      settingsSmtpPortLabel: 'SMTP 端口',
+      settingsSmtpSecurityLabel: 'SMTP 加密方式',
+      settingsSmtpSecurityTls: 'TLS/SSL（通常 465）',
+      settingsSmtpSecurityStarttls: 'STARTTLS（通常 587）',
+      settingsSmtpSecurityNone: '无加密（通常 25）',
+      settingsSmtpUsernameLabel: 'SMTP 用户名',
+      settingsSmtpUsernamePlaceholder: '通常为邮箱地址；不认证中继可留空',
+      settingsSmtpUsernameRequired: '已配置 SMTP 密码，请同时填写 SMTP 用户名（不认证中继请清除密码）。',
+      settingsSmtpPasswordLabel: 'SMTP 密码/授权码',
+      settingsSmtpPasswordPlaceholder: '输入 SMTP 密码或授权码',
+      settingsSmtpFromLabel: '发件人',
+      settingsSmtpFromPlaceholder: '如 DSH 用量 <name@example.com>',
+      settingsSmtpToLabel: '收件人（多个地址用逗号或分号分隔）',
+      settingsSmtpToPlaceholder: '如 name@example.com',
+      settingsEmailHint: '测试邮件使用已保存的配置；各套餐的通知开关位于对应套餐卡片内，阈值 0 表示只通知耗尽。',
+      settingsEmailTest: '发送测试邮件',
+      settingsEmailTesting: '发送中…',
+      settingsEmailTestSent: '测试邮件已发送',
+      settingsEmailTestFailed: '测试邮件发送失败',
+      settingsEmailSaveFirst: '请先保存配置和凭据，再发送测试邮件',
+      settingsEmailPlanWarning: '有套餐已开启邮件通知，但 SMTP 配置不完整，暂时不会发送邮件。',
       settingsDeepSeekToggleLabel: '启用 DeepSeek 余额',
       settingsDeepSeekKeyPlaceholder: '输入 DeepSeek API Key',
-      settingsDeepSeekHint: 'API Key 保存在 DSH 本机凭据库，未单独填写时自动复用模型配置中的 DeepSeek Key。',
       settingsQwenToggleLabel: '启用千问 Token Plan',
       settingsMomaToggleLabel: '启用移动云 Token Plan',
       settingsQwenCredentialLabel: '千问凭据',
       settingsQwenCredentialPlaceholder: '输入千问模型 API Key',
-      settingsQwenHint: '用量数据来自官方千问 CLI 登录态。这里填写 DSH 中千问模型的 API Key（引用名 QWEN_TOKEN_PLAN_CN_API_KEY）即可显示卡片，未单独填写时自动复用模型配置中的千问 Key；实际查询需在用量面板登录千问 CLI（qianwen login）。',
+      settingsQwenHint: '用量数据来自官方千问 CLI 登录态；实际查询需在用量面板登录千问 CLI（qianwen login）。',
       settingsSave: '保存',
       settingsSaving: '保存中…',
       settingsSaved: '已保存',
@@ -162,7 +234,7 @@ window.__ModuleLoader__.load({
       momaAccessKeyPlaceholder: '输入移动云 AccessKey ID',
       momaSecretKeyLabel: 'AccessKey Secret',
       momaSecretKeyPlaceholder: '输入移动云 AccessKey Secret',
-      momaSettingsHint: '在移动云控制台创建 AccessKey ID / Secret 后填写。保存后会自动查询账号下全部团队版实例。移动云部分团队版接口要求主账号；如果提示权限不足，请使用主账号 AK/SK。清除只移除本机凭据库里的值。',
+      momaSettingsHint: '在移动云控制台创建 AccessKey ID / Secret 后填写。保存后会自动查询账号下全部团队版实例。移动云部分团队版接口要求主账号；如果提示权限不足，请使用主账号 AK/SK。',
     };
     const en = {
       panel: 'Usage',
@@ -216,10 +288,10 @@ window.__ModuleLoader__.load({
       momaMainAccountRequired: 'Main-account access required; use the main account AK/SK',
       momaUnitMt: 'MT',
       momaUnitTokens: 'tokens',
-      settingsDesc: 'Configure provider API keys, plan parameters, and refresh settings here. API keys stay in the local DSH credential store and are never read back after saving; when no separate key is configured, the matching model-configuration key is used.',
+      settingsDesc: 'Configure provider API keys, plan parameters, email notifications, and refresh settings here.',
       settingsGeneral: 'General',
       settingsRefreshLabel: 'Background refresh interval (minutes)',
-      settingsWarnLabel: 'Low-quota warning threshold (%)',
+      settingsWarnLabel: 'Progress-bar low-quota warning threshold (%)',
       settingsZhipuToggleLabel: 'Enable GLM Code Plan',
       settingsZhipuTypeLabel: 'Plan type',
       settingsZhipuTypePersonal: 'Personal',
@@ -232,15 +304,43 @@ window.__ModuleLoader__.load({
       settingsZhipuApiKeyLabel: 'GLM API Key',
       settingsDeepSeekApiKeyLabel: 'DeepSeek API Key',
       settingsZhipuKeyPlaceholder: 'Enter the GLM API Key',
-      settingsZhipuHint: 'Team plans require the organization and project IDs (copy them from the Coding Plan request headers; see the README); the API key stays in the local DSH credential store and falls back to the Zhipu key in the model configuration when left blank.',
+      settingsZhipuHint: 'Team plans require the organization and project IDs (copy them from the Coding Plan request headers; see the README).',
+      settingsQuotaNotifyLabel: 'Email me about quota',
+      settingsQuotaNotifyThresholdLabel: 'Notify threshold (remaining %; 0 = exhausted only)',
+      settingsDeepseekNotifyLabel: 'Email me about DeepSeek balance',
+      settingsDeepseekNotifyThresholdLabel: 'Balance notify threshold',
+      settingsDeepseekNotifyCurrencyLabel: 'Balance currency',
+      settingsEmailTitle: 'Email notifications',
+      settingsSmtpHostLabel: 'SMTP host',
+      settingsSmtpHostPlaceholder: 'e.g. smtp.qq.com',
+      settingsSmtpPortLabel: 'SMTP port',
+      settingsSmtpSecurityLabel: 'SMTP security',
+      settingsSmtpSecurityTls: 'TLS/SSL (usually 465)',
+      settingsSmtpSecurityStarttls: 'STARTTLS (usually 587)',
+      settingsSmtpSecurityNone: 'No encryption (usually 25)',
+      settingsSmtpUsernameLabel: 'SMTP username',
+      settingsSmtpUsernamePlaceholder: 'Usually the email address; leave blank for an unauthenticated relay',
+      settingsSmtpUsernameRequired: 'An SMTP password is configured; also enter an SMTP username (clear the password for an unauthenticated relay).',
+      settingsSmtpPasswordLabel: 'SMTP password / app password',
+      settingsSmtpPasswordPlaceholder: 'Enter the SMTP password or app password',
+      settingsSmtpFromLabel: 'From',
+      settingsSmtpFromPlaceholder: 'e.g. DSH usage <name@example.com>',
+      settingsSmtpToLabel: 'To (separate multiple addresses with commas or semicolons)',
+      settingsSmtpToPlaceholder: 'e.g. name@example.com',
+      settingsEmailHint: 'Test messages use saved settings; each plan’s notification switch is inside its card, and threshold 0 means notify only when exhausted.',
+      settingsEmailTest: 'Send test email',
+      settingsEmailTesting: 'Sending…',
+      settingsEmailTestSent: 'Test email sent',
+      settingsEmailTestFailed: 'Test email failed',
+      settingsEmailSaveFirst: 'Save the configuration and credentials before sending a test email',
+      settingsEmailPlanWarning: 'Some plans have email notifications enabled, but SMTP is incomplete, so no mail will be sent yet.',
       settingsDeepSeekToggleLabel: 'Enable DeepSeek balance',
       settingsDeepSeekKeyPlaceholder: 'Enter the DeepSeek API key',
-      settingsDeepSeekHint: 'The API key stays in the local DSH credential store and falls back to the DeepSeek key in the model configuration when left blank.',
       settingsQwenToggleLabel: 'Enable Qwen Token Plan',
       settingsMomaToggleLabel: 'Enable China Mobile Token Plan',
       settingsQwenCredentialLabel: 'Qwen credential',
       settingsQwenCredentialPlaceholder: 'Enter the Qwen model API key',
-      settingsQwenHint: 'Usage comes from the official Qwen CLI login. Enter the Qwen model API key from DSH (reference QWEN_TOKEN_PLAN_CN_API_KEY) to show the card; when left blank, the Qwen key in the model configuration is used. The actual query needs a Qwen CLI login (qianwen login) in the usage panel.',
+      settingsQwenHint: 'Usage comes from the official Qwen CLI login; run a Qwen CLI login (qianwen login) from the usage panel first.',
       settingsSave: 'Save',
       settingsSaving: 'Saving…',
       settingsSaved: 'Saved',
@@ -270,7 +370,7 @@ window.__ModuleLoader__.load({
       momaAccessKeyPlaceholder: 'Enter the China Mobile AccessKey ID',
       momaSecretKeyLabel: 'AccessKey Secret',
       momaSecretKeyPlaceholder: 'Enter the China Mobile AccessKey Secret',
-      momaSettingsHint: 'Create an AccessKey ID and Secret in the China Mobile console, then enter them here. All team instances on the account are queried automatically. Some China Mobile team endpoints require a main-account AK/SK; use one if permission is denied. Clearing removes only values stored in the local credential store.',
+      momaSettingsHint: 'Create an AccessKey ID and Secret in the China Mobile console, then enter them here. All team instances on the account are queried automatically. Some China Mobile team endpoints require a main-account AK/SK; use one if permission is denied.',
     };
 
     const CSS = `
@@ -373,6 +473,18 @@ window.__ModuleLoader__.load({
     var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary)); outline-offset: 2px; }
 .dshu-settings-card-name { margin: 0 0 10px; font-size: 14px; line-height: 22px; font-weight: 500;
   color: var(--dsw-alias-label-primary); }
+.dshu-settings-card-heading { margin: 0; }
+.dshu-settings-card-body { margin-top: 10px; }
+.dshu-settings-card-body[hidden] { display: none; }
+.dshu-settings-disclosure { display: flex; align-items: center; gap: 8px; width: 100%; box-sizing: border-box;
+  margin: 0; padding: 0; border: 0; border-radius: 6px; background: transparent; color: inherit;
+  font: inherit; text-align: left; cursor: pointer; }
+.dshu-settings-disclosure:hover { color: var(--dsw-alias-label-primary); }
+.dshu-settings-disclosure:focus-visible { outline: var(--dsw-focus-ring-width, 2px) solid
+  var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary)); outline-offset: 2px; }
+.dshu-settings-chevron { margin-left: auto; font-size: 12px; line-height: 1; color: var(--dsw-alias-label-tertiary, var(--dsw-alias-label-secondary));
+  transition: transform .15s ease; }
+.dshu-settings-disclosure[aria-expanded="true"] .dshu-settings-chevron { transform: rotate(90deg); }
 .dshu-settings-message { margin-top: 10px; font-size: 12px; line-height: 1.5; word-break: break-word; }
 .dshu-settings-message.error { color: var(--dsw-alias-state-error-primary); }
 .dshu-settings-message.ok { color: var(--dsw-alias-state-success-primary); }
@@ -974,7 +1086,7 @@ window.__ModuleLoader__.load({
     function UsageSettingsPage(props) {
       const t = typeof props?.t === 'function' ? props.t : ctxLocale().t;
       const {
-        configForm, describeCredentials, describeProviderCredentials,
+        configForm, describeCredentials, describeProviderCredentials, testEmail,
         setCredentials, unsetCredentials, subscribeCredentials, subscribeModelSettings, refreshUsage,
       } = props || {};
 
@@ -986,6 +1098,7 @@ window.__ModuleLoader__.load({
       const [credDrafts, setCredDrafts] = React.useState({});
       const [busy, setBusy] = React.useState({});
       const [messages, setMessages] = React.useState({});
+      const [openCards, setOpenCards] = React.useState({});
       const mounted = React.useRef(true);
       const credRequestSeq = React.useRef(0);
 
@@ -1056,6 +1169,9 @@ window.__ModuleLoader__.load({
       const setCardMessage = (card, message) => {
         setMessages((prev) => ({ ...prev, [card]: message }));
       };
+      const toggleCard = (cardId) => {
+        setOpenCards((prev) => ({ ...prev, [cardId]: !prev[cardId] }));
+      };
 
       const groupState = (refs) => {
         const infos = refs.map((ref) => credStatus.refs?.[ref]);
@@ -1089,9 +1205,31 @@ window.__ModuleLoader__.load({
       };
 
       const fieldLabel = (field) => {
+        if (field === USAGE_SMTP_PASSWORD_REF) return t('settingsSmtpPasswordLabel');
         const key = CONFIG_FIELD_LABELS[field];
         return key ? t(key) : field;
       };
+      const smtpPasswordConfigured = () => Boolean(credStatus.refs?.[USAGE_SMTP_PASSWORD_REF]?.configured)
+        || Boolean(String(credDrafts[USAGE_SMTP_PASSWORD_REF] ?? '').trim());
+      const smtpPasswordReady = () => credStatus.loading || smtpPasswordConfigured();
+      const smtpProblem = () => {
+        if (!draft) return 'smtpHost';
+        if (!String(draft.smtpHost ?? '').trim()) return 'smtpHost';
+        const port = Number(draft.smtpPort);
+        if (draft.smtpPort === '' || draft.smtpPort == null || !Number.isInteger(port) || port < 1 || port > 65535) return 'smtpPort';
+        if (!SMTP_SECURITY_VALUES.includes(draft.smtpSecurity)) return 'smtpSecurity';
+        if (!parseMailbox(draft.smtpFrom)) return 'smtpFrom';
+        const to = parseMailboxList(draft.smtpTo);
+        if (to.length === 0 || to.some((address) => !parseMailbox(address))) return 'smtpTo';
+        const username = String(draft.smtpUsername ?? '').trim();
+        if (!credStatus.loading && smtpPasswordConfigured() && !username) return 'smtpUsername';
+        if (username && !smtpPasswordReady()) return USAGE_SMTP_PASSWORD_REF;
+        return null;
+      };
+      const anyPlanNotificationsOn = Boolean(draft && (
+        draft.zhipuNotifyEnabled || draft.qwenNotifyEnabled
+        || draft.momaNotifyEnabled || draft.deepseekNotifyEnabled
+      ));
       const validateConfigFields = (fields) => {
         for (const field of fields) {
           const value = draft?.[field];
@@ -1105,22 +1243,79 @@ window.__ModuleLoader__.load({
             if (value === '' || value == null || !Number.isFinite(number) || number < 1) {
               return t('settingsInvalidValue', { field: fieldLabel(field) });
             }
-          } else if (field === 'warnRemainingPct') {
+          } else if (field === 'warnRemainingPct'
+            || field === 'zhipuNotifyThresholdPct'
+            || field === 'qwenNotifyThresholdPct'
+            || field === 'momaNotifyThresholdPct') {
             const number = Number(value);
             if (value === '' || value == null || !Number.isFinite(number) || number < 0 || number > 100) {
               return t('settingsInvalidValue', { field: fieldLabel(field) });
             }
+          } else if (field === 'deepseekNotifyThreshold') {
+            const number = Number(value);
+            if (value === '' || value == null || !Number.isFinite(number) || number < 0) {
+              return t('settingsInvalidValue', { field: fieldLabel(field) });
+            }
+          } else if (field === 'deepseekNotifyCurrency') {
+            if (draft?.deepseekNotifyEnabled && !String(value ?? '').trim()) {
+              return t('settingsInvalidValue', { field: fieldLabel(field) });
+            }
           } else if (field === 'zhipuEndpoint') {
             if (!String(value ?? '').trim()) return t('settingsInvalidValue', { field: fieldLabel(field) });
+          } else if (field === 'smtpHost') {
+            if (anyPlanNotificationsOn && !String(value ?? '').trim()) {
+              return t('settingsInvalidValue', { field: fieldLabel(field) });
+            }
+          } else if (field === 'smtpPort') {
+            const number = Number(value);
+            if (value === '' || value == null || !Number.isInteger(number) || number < 1 || number > 65535) {
+              return t('settingsInvalidValue', { field: fieldLabel(field) });
+            }
+          } else if (field === 'smtpSecurity') {
+            if (!SMTP_SECURITY_VALUES.includes(value)) {
+              return t('settingsInvalidValue', { field: fieldLabel(field) });
+            }
+          } else if (field === 'smtpFrom') {
+            const text = String(value ?? '').trim();
+            if ((anyPlanNotificationsOn && !text) || (text && !parseMailbox(text))) {
+              return t('settingsInvalidValue', { field: fieldLabel(field) });
+            }
+          } else if (field === 'smtpTo') {
+            const list = parseMailboxList(value);
+            if ((anyPlanNotificationsOn && list.length === 0)
+              || list.some((address) => !parseMailbox(address))) {
+              return t('settingsInvalidValue', { field: fieldLabel(field) });
+            }
           }
+        }
+        if (fields.includes('smtpUsername') && !credStatus.loading && smtpPasswordConfigured()
+          && !String(draft?.smtpUsername ?? '').trim()) {
+          return t('settingsSmtpUsernameRequired');
+        }
+        if (fields.includes('smtpHost') && anyPlanNotificationsOn) {
+          const problem = smtpProblem();
+          if (problem) return t('settingsInvalidValue', { field: fieldLabel(problem) });
         }
         return null;
       };
       const normalizeConfigValue = (field, value) => {
-        if (field === 'zhipuType' || field === 'refreshMinutes' || field === 'warnRemainingPct') return Number(value);
-        if (field === 'zhipuEndpoint') return String(value ?? '').trim();
+        if (field === 'zhipuType' || field === 'refreshMinutes' || field === 'warnRemainingPct'
+          || field === 'zhipuNotifyThresholdPct' || field === 'qwenNotifyThresholdPct'
+          || field === 'momaNotifyThresholdPct' || field === 'deepseekNotifyThreshold'
+          || field === 'smtpPort') return Number(value);
+        if (field === 'zhipuEndpoint' || field === 'smtpHost' || field === 'smtpUsername'
+          || field === 'smtpFrom' || field === 'smtpTo') return String(value ?? '').trim();
+        if (field === 'deepseekNotifyCurrency') return String(value ?? '').trim().toUpperCase();
+        if (field === 'smtpSecurity') return String(value ?? '').trim().toLowerCase();
         return value;
       };
+      const emailDirty = Boolean(draft && configSnapshot.value && (
+        EMAIL_CONFIG_FIELDS.some((field) => {
+          const saved = configSnapshot.value?.[field] ?? DEFAULT_SETTINGS[field];
+          return !Object.is(normalizeConfigValue(field, draft[field]), saved);
+        })
+        || Boolean(String(credDrafts[USAGE_SMTP_PASSWORD_REF] ?? '').trim())
+      ));
 
       const saveCard = async (card, configFields, credentialRefs, options = {}) => {
         if (!draft || configSnapshot.status !== 'ready') {
@@ -1240,6 +1435,40 @@ window.__ModuleLoader__.load({
         }
       };
 
+      const sendTestEmail = async () => {
+        if (emailDirty) {
+          setCardMessage('email', { kind: 'info', text: t('settingsEmailSaveFirst') });
+          return;
+        }
+        if (typeof testEmail !== 'function') {
+          setCardMessage('email', { kind: 'error', text: t('settingsEmailTestFailed') });
+          return;
+        }
+        setCardBusy('email', 'test');
+        setCardMessage('email', null);
+        try {
+          const result = await testEmail();
+          if (!mounted.current) return;
+          if (result?.ok) {
+            setCardMessage('email', { kind: 'ok', text: t('settingsEmailTestSent') });
+          } else {
+            setCardMessage('email', {
+              kind: 'error',
+              text: `${t('settingsEmailTestFailed')}: ${String(result?.error || 'unknown')}`,
+            });
+          }
+        } catch (error) {
+          if (mounted.current) {
+            setCardMessage('email', {
+              kind: 'error',
+              text: `${t('settingsEmailTestFailed')}: ${String(error?.message || error)}`,
+            });
+          }
+        } finally {
+          if (mounted.current) setCardBusy('email', null);
+        }
+      };
+
       if (configSnapshot.status !== 'ready' || !draft) {
         return h('div', { className: 'dshu-settings' },
           h('style', null, CSS),
@@ -1250,15 +1479,35 @@ window.__ModuleLoader__.load({
               configSnapshot.status === 'unavailable' ? t('settingsConfigUnavailable') : t('settingsLoadingConfig'))));
       }
 
-      const card = (cardId, title, dotLevel, fields, configFields, credentialRefs, options, hint) => {
+      const card = (cardId, title, dotLevel, fields, configFields, credentialRefs, options = {}, hint) => {
         const group = groupState(credentialRefs);
         const busyState = busy[cardId];
         const message = messages[cardId];
         const titleId = `dshu-settings-${cardId}-title`;
-        return h('section', { key: cardId, className: 'dshu-card', 'aria-labelledby': titleId },
-          h('h3', { id: titleId, className: 'dshu-card-name dshu-settings-card-name' },
-            dotLevel && h('span', { className: 'dshu-dot', style: { '--dshu-level': dotLevel }, 'aria-hidden': 'true' }),
-            title),
+        const bodyId = `${titleId}-body`;
+        const collapsible = options.collapsible === true;
+        const expanded = collapsible && Boolean(options.open);
+        const headerProps = {
+          id: titleId,
+          className: 'dshu-card-name dshu-settings-card-name dshu-settings-card-heading',
+        };
+        const headerDot = dotLevel
+          && h('span', { key: 'dot', className: 'dshu-dot', style: { '--dshu-level': dotLevel }, 'aria-hidden': 'true' });
+        const header = collapsible
+          ? h('h3', headerProps,
+              h('button', {
+                className: 'dshu-settings-disclosure',
+                type: 'button',
+                'aria-expanded': expanded,
+                'aria-controls': bodyId,
+                onClick: options.onToggle,
+              }, headerDot, title, h('span', { className: 'dshu-settings-chevron', 'aria-hidden': 'true' }, '▸')))
+          : h('h3', headerProps, headerDot, title);
+        const body = h('div', {
+          id: bodyId,
+          className: 'dshu-settings-card-body',
+          hidden: collapsible && !expanded,
+        },
           h('form', {
             onSubmit: (event) => {
               event.preventDefault();
@@ -1280,12 +1529,14 @@ window.__ModuleLoader__.load({
                 disabled: busyState != null || !group.hasStored,
                 'aria-label': t('settingsClearFor', { provider: title }),
                 onClick: () => { void clearCard(cardId, credentialRefs); },
-              }, busyState === 'clear' ? t('settingsClearing') : t('settingsClear')))),
+              }, busyState === 'clear' ? t('settingsClearing') : t('settingsClear')),
+              ...(Array.isArray(options.extraActions) ? options.extraActions : []))),
           message && h('div', {
             className: 'dshu-settings-message ' + (message.kind === 'error' ? 'error' : message.kind === 'info' ? 'info' : 'ok'),
             role: message.kind === 'error' ? 'alert' : 'status',
           }, message.text),
           hint && h('p', { className: 'dshu-settings-hint' }, hint));
+        return h('section', { key: cardId, className: 'dshu-card', 'aria-labelledby': titleId }, header, body);
       };
 
       const credentialRow = (ref, placeholderKey, disabled) => h(SettingsTextField, {
@@ -1293,7 +1544,8 @@ window.__ModuleLoader__.load({
         label: ref === ZHIPU_ACCESS_KEY_REF ? t('settingsZhipuApiKeyLabel')
           : ref === DEEPSEEK_ACCESS_KEY_REF ? t('settingsDeepSeekApiKeyLabel')
           : ref === QWEN_TOKEN_PLAN_KEY_REF ? t('settingsQwenCredentialLabel')
-          : ref === MOMA_ACCESS_KEY_REF ? t('momaAccessKeyLabel') : t('momaSecretKeyLabel'),
+          : ref === MOMA_ACCESS_KEY_REF ? t('momaAccessKeyLabel')
+          : ref === MOMA_SECRET_KEY_REF ? t('momaSecretKeyLabel') : t('settingsSmtpPasswordLabel'),
         type: 'password',
         value: credDrafts[ref] ?? '',
         placeholder: credentialPlaceholder(ref, placeholderKey),
@@ -1367,6 +1619,24 @@ window.__ModuleLoader__.load({
           disabled: busy.zhipu != null,
           onChange: (event) => updateConfig('zhipuEndpoint', event.target.value),
         }),
+        h(SettingsToggleField, {
+          key: 'zhipuNotifyEnabled',
+          label: t('settingsQuotaNotifyLabel'),
+          checked: draft.zhipuNotifyEnabled,
+          disabled: busy.zhipu != null,
+          onChange: (event) => updateConfig('zhipuNotifyEnabled', event.target.checked),
+        }),
+        h(SettingsTextField, {
+          key: 'zhipuNotifyThresholdPct',
+          label: t('settingsQuotaNotifyThresholdLabel'),
+          type: 'number',
+          value: draft.zhipuNotifyThresholdPct,
+          min: 0,
+          max: 100,
+          step: 1,
+          disabled: busy.zhipu != null,
+          onChange: (event) => updateConfig('zhipuNotifyThresholdPct', event.target.value === '' ? '' : Number(event.target.value)),
+        }),
       ];
 
       const deepseekFields = [
@@ -1379,6 +1649,30 @@ window.__ModuleLoader__.load({
         }),
         credentialRow(DEEPSEEK_ACCESS_KEY_REF, 'settingsDeepSeekKeyPlaceholder', busy.deepseek != null),
         credentialStatus([DEEPSEEK_ACCESS_KEY_REF]),
+        h(SettingsToggleField, {
+          key: 'deepseekNotifyEnabled',
+          label: t('settingsDeepseekNotifyLabel'),
+          checked: draft.deepseekNotifyEnabled,
+          disabled: busy.deepseek != null,
+          onChange: (event) => updateConfig('deepseekNotifyEnabled', event.target.checked),
+        }),
+        h(SettingsTextField, {
+          key: 'deepseekNotifyThreshold',
+          label: t('settingsDeepseekNotifyThresholdLabel'),
+          type: 'number',
+          value: draft.deepseekNotifyThreshold,
+          min: 0,
+          step: 1,
+          disabled: busy.deepseek != null,
+          onChange: (event) => updateConfig('deepseekNotifyThreshold', event.target.value === '' ? '' : Number(event.target.value)),
+        }),
+        h(SettingsTextField, {
+          key: 'deepseekNotifyCurrency',
+          label: t('settingsDeepseekNotifyCurrencyLabel'),
+          value: draft.deepseekNotifyCurrency,
+          disabled: busy.deepseek != null,
+          onChange: (event) => updateConfig('deepseekNotifyCurrency', event.target.value),
+        }),
       ];
 
       const qwenFields = [
@@ -1391,6 +1685,24 @@ window.__ModuleLoader__.load({
         }),
         credentialRow(QWEN_TOKEN_PLAN_KEY_REF, 'settingsQwenCredentialPlaceholder', busy.qwen != null),
         credentialStatus([QWEN_TOKEN_PLAN_KEY_REF]),
+        h(SettingsToggleField, {
+          key: 'qwenNotifyEnabled',
+          label: t('settingsQuotaNotifyLabel'),
+          checked: draft.qwenNotifyEnabled,
+          disabled: busy.qwen != null,
+          onChange: (event) => updateConfig('qwenNotifyEnabled', event.target.checked),
+        }),
+        h(SettingsTextField, {
+          key: 'qwenNotifyThresholdPct',
+          label: t('settingsQuotaNotifyThresholdLabel'),
+          type: 'number',
+          value: draft.qwenNotifyThresholdPct,
+          min: 0,
+          max: 100,
+          step: 1,
+          disabled: busy.qwen != null,
+          onChange: (event) => updateConfig('qwenNotifyThresholdPct', event.target.value === '' ? '' : Number(event.target.value)),
+        }),
       ];
 
       const momaFields = [
@@ -1404,7 +1716,100 @@ window.__ModuleLoader__.load({
         credentialRow(MOMA_ACCESS_KEY_REF, 'momaAccessKeyPlaceholder', busy.moma != null),
         credentialRow(MOMA_SECRET_KEY_REF, 'momaSecretKeyPlaceholder', busy.moma != null),
         credentialStatus([MOMA_ACCESS_KEY_REF, MOMA_SECRET_KEY_REF]),
+        h(SettingsToggleField, {
+          key: 'momaNotifyEnabled',
+          label: t('settingsQuotaNotifyLabel'),
+          checked: draft.momaNotifyEnabled,
+          disabled: busy.moma != null,
+          onChange: (event) => updateConfig('momaNotifyEnabled', event.target.checked),
+        }),
+        h(SettingsTextField, {
+          key: 'momaNotifyThresholdPct',
+          label: t('settingsQuotaNotifyThresholdLabel'),
+          type: 'number',
+          value: draft.momaNotifyThresholdPct,
+          min: 0,
+          max: 100,
+          step: 1,
+          disabled: busy.moma != null,
+          onChange: (event) => updateConfig('momaNotifyThresholdPct', event.target.value === '' ? '' : Number(event.target.value)),
+        }),
       ];
+
+      const emailFields = [
+        anyPlanNotificationsOn && smtpProblem()
+          && h('div', {
+            key: 'email-plan-warning',
+            className: 'dshu-settings-message info',
+            role: 'status',
+          }, t('settingsEmailPlanWarning')),
+        h(SettingsTextField, {
+          key: 'smtpHost',
+          label: t('settingsSmtpHostLabel'),
+          value: draft.smtpHost,
+          placeholder: t('settingsSmtpHostPlaceholder'),
+          disabled: busy.email != null,
+          onChange: (event) => updateConfig('smtpHost', event.target.value),
+        }),
+        h(SettingsTextField, {
+          key: 'smtpPort',
+          label: t('settingsSmtpPortLabel'),
+          type: 'number',
+          value: draft.smtpPort,
+          min: 1,
+          max: 65535,
+          step: 1,
+          disabled: busy.email != null,
+          onChange: (event) => updateConfig('smtpPort', event.target.value === '' ? '' : Number(event.target.value)),
+        }),
+        h(SettingsSelectField, {
+          key: 'smtpSecurity',
+          label: t('settingsSmtpSecurityLabel'),
+          value: draft.smtpSecurity,
+          disabled: busy.email != null,
+          options: [
+            { value: 'tls', label: t('settingsSmtpSecurityTls') },
+            { value: 'starttls', label: t('settingsSmtpSecurityStarttls') },
+            { value: 'none', label: t('settingsSmtpSecurityNone') },
+          ],
+          onChange: (event) => updateConfig('smtpSecurity', event.target.value),
+        }),
+        h(SettingsTextField, {
+          key: 'smtpUsername',
+          label: t('settingsSmtpUsernameLabel'),
+          value: draft.smtpUsername,
+          placeholder: t('settingsSmtpUsernamePlaceholder'),
+          disabled: busy.email != null,
+          onChange: (event) => updateConfig('smtpUsername', event.target.value),
+        }),
+        credentialRow(USAGE_SMTP_PASSWORD_REF, 'settingsSmtpPasswordPlaceholder', busy.email != null),
+        credentialStatus([USAGE_SMTP_PASSWORD_REF]),
+        h(SettingsTextField, {
+          key: 'smtpFrom',
+          label: t('settingsSmtpFromLabel'),
+          value: draft.smtpFrom,
+          placeholder: t('settingsSmtpFromPlaceholder'),
+          disabled: busy.email != null,
+          onChange: (event) => updateConfig('smtpFrom', event.target.value),
+        }),
+        h(SettingsTextField, {
+          key: 'smtpTo',
+          label: t('settingsSmtpToLabel'),
+          value: draft.smtpTo,
+          placeholder: t('settingsSmtpToPlaceholder'),
+          disabled: busy.email != null,
+          onChange: (event) => updateConfig('smtpTo', event.target.value),
+        }),
+      ];
+
+      const emailTestButton = h('button', {
+        key: 'email-test',
+        className: 'dshu-refresh',
+        type: 'button',
+        disabled: busy.email != null || emailDirty || typeof testEmail !== 'function',
+        'aria-busy': busy.email === 'test' ? 'true' : undefined,
+        onClick: () => { void sendTestEmail(); },
+      }, busy.email === 'test' ? t('settingsEmailTesting') : t('settingsEmailTest'));
 
       const generalFields = [
         h(SettingsTextField, {
@@ -1442,16 +1847,37 @@ window.__ModuleLoader__.load({
             onClick: () => { void refreshCredentials(); },
           }, t('retry'))),
         card('zhipu', t('zhipu'), providerDot(draft.zhipuEnabled, [ZHIPU_ACCESS_KEY_REF]),
-          zhipuFields, ZHIPU_CONFIG_FIELDS, [ZHIPU_ACCESS_KEY_REF], {}, t('settingsZhipuHint')),
+          zhipuFields, ZHIPU_CONFIG_FIELDS, [ZHIPU_ACCESS_KEY_REF], {
+            collapsible: true,
+            open: Boolean(openCards.zhipu),
+            onToggle: () => toggleCard('zhipu'),
+          }, t('settingsZhipuHint')),
         card('deepseek', t('deepseek'), providerDot(draft.deepseekEnabled, [DEEPSEEK_ACCESS_KEY_REF]),
-          deepseekFields, DEEPSEEK_CONFIG_FIELDS, [DEEPSEEK_ACCESS_KEY_REF], {}, t('settingsDeepSeekHint')),
+          deepseekFields, DEEPSEEK_CONFIG_FIELDS, [DEEPSEEK_ACCESS_KEY_REF], {
+            collapsible: true,
+            open: Boolean(openCards.deepseek),
+            onToggle: () => toggleCard('deepseek'),
+          }, null),
         card('qwen', t('qwen'), providerDot(draft.qwenEnabled, [QWEN_TOKEN_PLAN_KEY_REF]),
-          qwenFields, QWEN_CONFIG_FIELDS, [QWEN_TOKEN_PLAN_KEY_REF], {}, t('settingsQwenHint')),
+          qwenFields, QWEN_CONFIG_FIELDS, [QWEN_TOKEN_PLAN_KEY_REF], {
+            collapsible: true,
+            open: Boolean(openCards.qwen),
+            onToggle: () => toggleCard('qwen'),
+          }, t('settingsQwenHint')),
         card('moma', t('moma'), draft.momaEnabled
           && groupState([MOMA_ACCESS_KEY_REF, MOMA_SECRET_KEY_REF]).configured
           ? 'var(--dsw-alias-state-success-primary)' : 'var(--dsw-alias-state-idle-primary)',
           momaFields, MOMA_CONFIG_FIELDS, [MOMA_ACCESS_KEY_REF, MOMA_SECRET_KEY_REF],
-          { requireAllCredentials: true, clearable: true }, t('momaSettingsHint')),
+          {
+            requireAllCredentials: true,
+            clearable: true,
+            collapsible: true,
+            open: Boolean(openCards.moma),
+            onToggle: () => toggleCard('moma'),
+          }, t('momaSettingsHint')),
+        card('email', t('settingsEmailTitle'), null,
+          emailFields, EMAIL_CONFIG_FIELDS, [USAGE_SMTP_PASSWORD_REF],
+          { clearable: true, extraActions: [emailTestButton] }, t('settingsEmailHint')),
         card('general', t('settingsGeneral'), null,
           generalFields, GENERAL_CONFIG_FIELDS, [], {}, null));
     }
@@ -1558,6 +1984,19 @@ window.__ModuleLoader__.load({
                 const response = await fetch('/dsh-usage/provider-credentials', { cache: 'no-store' });
                 if (!response.ok) throw new Error(`HTTP ${response.status}`);
                 return { ok: true, value: await response.json() };
+              } catch (error) {
+                return { ok: false, error: String(error?.message || error) };
+              }
+            },
+            async testEmail() {
+              try {
+                const response = await fetch('/dsh-usage/email-test', { method: 'POST', cache: 'no-store' });
+                let body = null;
+                try { body = await response.json(); } catch {}
+                if (!response.ok || body?.ok !== true) {
+                  throw new Error(String(body?.error || `HTTP ${response.status}`));
+                }
+                return { ok: true, value: body };
               } catch (error) {
                 return { ok: false, error: String(error?.message || error) };
               }

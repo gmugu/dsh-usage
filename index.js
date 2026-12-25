@@ -1,9 +1,22 @@
 /** Host half: fetch DeepSeek balance + Zhipu/Qwen/China Mobile token-plan quotas, serve one JSON endpoint. */
 import { execFile, spawn } from 'node:child_process';
 import { createHash, createHmac, randomUUID } from 'node:crypto';
-import { readFile, access } from 'node:fs/promises';
+import { readFile, access, writeFile, rename, mkdir } from 'node:fs/promises';
+import { homedir } from 'node:os';
 import { join } from 'node:path';
 import z from '@deepseek-ai/schemastery';
+import {
+  composeTestEmail,
+  emptyNotificationState,
+  evaluateAndSendNotifications,
+  normalizeNotificationState,
+} from './notify.js';
+import {
+  readSmtpConfig,
+  sanitizeMailError,
+  sendSmtpMail,
+  validateSmtpConfig,
+} from './email.js';
 
 export const inject = ['webServer', 'credentials'];
 
@@ -22,6 +35,21 @@ export const Config = z.object({
   momaEnabled: volatileField(z.boolean().default(true).description('启用移动云 Token Plan 额度（需配置移动云 AK/SK）')),
   refreshMinutes: volatileField(z.number().default(5).description('后台刷新间隔（分钟）')),
   warnRemainingPct: volatileField(z.number().default(20).description('剩余百分比低于该值时进度条转警示色')),
+  smtpHost: volatileField(z.string().default('').description('SMTP 服务器地址')),
+  smtpPort: volatileField(z.number().min(1).max(65535).default(465).description('SMTP 端口')),
+  smtpSecurity: volatileField(z.string().default('tls').description('SMTP 加密方式：tls、starttls 或 none')),
+  smtpUsername: volatileField(z.string().default('').description('SMTP 用户名（可留空表示不认证）')),
+  smtpFrom: volatileField(z.string().default('').description('发件地址，如 名称 <name@example.com>')),
+  smtpTo: volatileField(z.string().default('').description('收件地址，多个地址用逗号或分号分隔')),
+  zhipuNotifyEnabled: volatileField(z.boolean().default(false).description('智谱套餐邮件通知')),
+  zhipuNotifyThresholdPct: volatileField(z.number().min(0).max(100).default(20).description('智谱通知阈值（剩余百分比）')),
+  qwenNotifyEnabled: volatileField(z.boolean().default(false).description('千问套餐邮件通知')),
+  qwenNotifyThresholdPct: volatileField(z.number().min(0).max(100).default(20).description('千问通知阈值（剩余百分比）')),
+  momaNotifyEnabled: volatileField(z.boolean().default(false).description('移动云套餐邮件通知')),
+  momaNotifyThresholdPct: volatileField(z.number().min(0).max(100).default(20).description('移动云通知阈值（剩余百分比）')),
+  deepseekNotifyEnabled: volatileField(z.boolean().default(false).description('DeepSeek 余额邮件通知')),
+  deepseekNotifyThreshold: volatileField(z.number().min(0).default(10).description('DeepSeek 余额通知阈值')),
+  deepseekNotifyCurrency: volatileField(z.string().default('CNY').description('DeepSeek 余额通知币种')),
 });
 
 const ZHIPU_WINDOW_KINDS = { 3: 'hours', 6: 'week' };
@@ -33,6 +61,7 @@ const DEEPSEEK_ACCESS_KEY_REF = 'DEEPSEEK_API_KEY';
 const QWEN_TOKEN_PLAN_KEY_REF = 'QWEN_TOKEN_PLAN_CN_API_KEY';
 const MOMA_ACCESS_KEY_REF = 'MOMA_ACCESS_KEY';
 const MOMA_SECRET_KEY_REF = 'MOMA_SECRET_KEY';
+const USAGE_SMTP_PASSWORD_REF = 'USAGE_SMTP_PASSWORD';
 const PI_AI_MODEL_PACKAGE = '@deepseek-ai/dsh-llm-pi-ai';
 const DEEPSEEK_MODEL_PACKAGE = '@deepseek-ai/dsh-llm-deepseek-api-key';
 const PROVIDER_FIXED_REFS = Object.freeze({
@@ -121,8 +150,125 @@ export function apply(ctx, rawConfig) {
   });
   const state = emptyState();
   let inflight = null;
+  let queuedInflight = null;
   let lastAttempt = 0;
   let qwenCliEntry = undefined;
+  let lastEmailTestAt = 0;
+
+  const notificationStatePath = join(
+    process.env.DSH_HOME ?? join(homedir(), '.dsh'),
+    'storages',
+    'dsh-usage-notify.json',
+  );
+  let notificationState = emptyNotificationState();
+  let notificationQueue = Promise.resolve();
+  let notificationWrite = Promise.resolve();
+  const notificationStateReady = (async () => {
+    try {
+      const raw = JSON.parse(await readFile(notificationStatePath, 'utf8'));
+      notificationState = normalizeNotificationState(raw);
+    } catch (error) {
+      if (error?.code !== 'ENOENT') {
+        console.warn(`[dsh-usage] cannot read notification state: ${String(error?.message || error)}`);
+      }
+    }
+  })();
+
+  /** Atomic, serialized persistence for the small non-secret alert flag file. */
+  function saveNotificationState() {
+    const payload = JSON.stringify(notificationState);
+    notificationWrite = notificationWrite.then(async () => {
+      await mkdir(join(notificationStatePath, '..'), { recursive: true });
+      const temporary = `${notificationStatePath}.${process.pid}.tmp`;
+      await writeFile(temporary, payload, 'utf8');
+      await rename(temporary, notificationStatePath);
+    }).catch((error) => {
+      console.warn(`[dsh-usage] cannot save notification state: ${String(error?.message || error)}`);
+    });
+    return notificationWrite;
+  }
+
+  async function readEmailContext() {
+    const smtp = readSmtpConfig(config);
+    const password = await resolveCredentialValue(USAGE_SMTP_PASSWORD_REF);
+    const problem = validateSmtpConfig(smtp, password);
+    return { smtp, password, problem };
+  }
+
+  function notificationSnapshot(freshProviders) {
+    const snapshot = {};
+    if (freshProviders.has('zhipu') && state.zhipu) {
+      snapshot.zhipu = {
+        windows: (state.zhipu.windows || []).map((window) => ({
+          kind: window.kind,
+          hours: window.hours,
+          remainingPct: window.remainingPct,
+          remainingCredits: window.remainingCredits,
+          totalCredits: window.totalCredits,
+        })),
+      };
+    }
+    if (freshProviders.has('qwen') && state.qwen) {
+      snapshot.qwen = {
+        remainingPct: state.qwen.remainingPct,
+        credits: state.qwen.credits ? { ...state.qwen.credits } : null,
+      };
+    }
+    if (freshProviders.has('moma') && state.moma) {
+      snapshot.moma = {
+        instances: (state.moma.instances || []).map((instance) => ({
+          instanceId: instance.instanceId,
+          remain: instance.remain,
+          total: instance.total,
+          remainingPct: instance.remainingPct,
+        })),
+      };
+    }
+    if (freshProviders.has('deepseek') && state.deepseek) {
+      snapshot.deepseek = {
+        balances: (state.deepseek.balances || []).map((balance) => ({ ...balance })),
+      };
+    }
+    return snapshot;
+  }
+
+  function scheduleNotificationCheck(freshProviders, snapshot) {
+    notificationQueue = notificationQueue.then(async () => {
+      await notificationStateReady;
+      const notificationsRequested = config.zhipuNotifyEnabled === true
+        || config.qwenNotifyEnabled === true
+        || config.momaNotifyEnabled === true
+        || config.deepseekNotifyEnabled === true;
+      let emailContext = null;
+      if (notificationsRequested) emailContext = await readEmailContext();
+      const sendEmail = emailContext && !emailContext.problem
+        ? async ({ subject, text }) => {
+            const sent = await sendSmtpMail({
+              smtp: emailContext.smtp,
+              password: emailContext.password,
+              subject,
+              text,
+            });
+            return sent.accepted;
+          }
+        : undefined;
+      const outcome = await evaluateAndSendNotifications({
+        notifyState: notificationState,
+        freshProviders,
+        snapshot,
+        config,
+        smtpReady: Boolean(emailContext && !emailContext.problem),
+        sendEmail,
+      });
+      if (outcome.changed) await saveNotificationState();
+      for (const failure of outcome.failures) {
+        const subject = failure.target ? `${failure.provider} ${failure.target}` : failure.provider;
+        console.warn(`[dsh-usage] email notification failed for ${subject}: ${sanitizeMailError(failure.error, [emailContext?.password])}`);
+      }
+    }).catch((error) => {
+      console.warn(`[dsh-usage] notification check failed: ${String(error?.message || error)}`);
+    });
+  }
 
   async function fetchJson(url, headers) {
     const controller = new AbortController();
@@ -320,9 +466,9 @@ export function apply(ctx, rawConfig) {
   }
 
   async function refreshZhipu() {
-    if (!config.zhipuEnabled) { state.zhipu = null; return; }
+    if (!config.zhipuEnabled) { state.zhipu = null; return false; }
     const { key } = await resolveProviderCredential('zhipu');
-    if (!key) { state.zhipu = null; return; }
+    if (!key) { state.zhipu = null; return false; }
     if (!state.zhipu) state.zhipu = { configured: true, windows: [], error: null };
     state.zhipu.configured = true;
     const headers = { Authorization: key, 'User-Agent': 'Mozilla/5.0 (DSH usage plugin)' };
@@ -359,12 +505,13 @@ export function apply(ctx, rawConfig) {
     windows.sort((a, b) => (a.kind === 'hours' ? -1 : 1) - (b.kind === 'hours' ? -1 : 1));
     state.zhipu.windows = windows;
     state.zhipu.error = null;
+    return true;
   }
 
   async function refreshDeepSeek() {
-    if (!config.deepseekEnabled) { state.deepseek = null; return; }
+    if (!config.deepseekEnabled) { state.deepseek = null; return false; }
     const { key } = await resolveProviderCredential('deepseek');
-    if (!key) { state.deepseek = null; return; }
+    if (!key) { state.deepseek = null; return false; }
     if (!state.deepseek) state.deepseek = { configured: true, balances: [], error: null };
     state.deepseek.configured = true;
     const body = await fetchJson('https://api.deepseek.com/user/balance', {
@@ -383,6 +530,7 @@ export function apply(ctx, rawConfig) {
       : [];
     state.deepseek.balances = balances;
     state.deepseek.error = null;
+    return true;
   }
 
   async function fetchMoma(path, params, accessKey, secretKey) {
@@ -410,12 +558,12 @@ export function apply(ctx, rawConfig) {
 
   /** Mobile Cloud MoMA team Token Plan: instance totals/expiry plus per-API-key usage. */
   async function refreshMoma() {
-    if (!config.momaEnabled) { state.moma = null; return; }
+    if (!config.momaEnabled) { state.moma = null; return false; }
     const [accessKey, secretKey] = await Promise.all([
       resolveCredentialValue(MOMA_ACCESS_KEY_REF),
       resolveCredentialValue(MOMA_SECRET_KEY_REF),
     ]);
-    if (!accessKey || !secretKey) { state.moma = null; return; }
+    if (!accessKey || !secretKey) { state.moma = null; return false; }
     if (!state.moma) state.moma = { configured: true, instances: [], error: null };
     state.moma.configured = true;
 
@@ -502,6 +650,7 @@ export function apply(ctx, rawConfig) {
     }
     state.moma.instances = instances;
     state.moma.error = keyError ? String(keyError?.message || keyError) : null;
+    return true;
   }
 
   /** Locate the qianwen CLI package's Node entry under an absolute PATH directory (no .cmd/.ps1 shims). */
@@ -571,14 +720,14 @@ export function apply(ctx, rawConfig) {
   }
 
   async function refreshQwen() {
-    if (!config.qwenEnabled) { state.qwen = null; return; }
+    if (!config.qwenEnabled) { state.qwen = null; return false; }
     const { key: credential } = await resolveProviderCredential('qwen');
-    if (!credential) { state.qwen = null; return; }
+    if (!credential) { state.qwen = null; return false; }
     if (!state.qwen) state.qwen = { error: null };
     const entry = await findQwenCli();
     if (!entry) {
       state.qwen = { ...state.qwen, error: 'cli-missing', credits: null, expiresAt: null };
-      return;
+      return false;
     }
     const { error, stdout, stderr } = await execNode(entry, ['usage', 'summary', '--format', 'json']);
     let body = null;
@@ -588,11 +737,11 @@ export function apply(ctx, rawConfig) {
     }
     if (body?.error?.code === 'AUTH_REQUIRED' || body?.error?.code === 'EAUTH' || body?.error?.code === 'TOKEN_EXPIRED') {
       state.qwen = { ...state.qwen, error: 'auth', credits: null, expiresAt: null, seats: [] };
-      return;
+      return false;
     }
     if (!body || !body?.token_plan) {
       state.qwen = { ...state.qwen, error: 'query-failed', credits: null, expiresAt: null, seats: [] };
-      return;
+      return false;
     }
     const plan = body?.token_plan ?? body?.tokenPlan ?? null;
     const total = pickNumber(plan, ['totalCredits', 'total_credits', 'total', 'credits']);
@@ -608,7 +757,8 @@ export function apply(ctx, rawConfig) {
     }
     const expiresAt = normalizeEpoch(plan?.resetDate ?? plan?.reset_date ?? plan?.endTime ?? plan?.end_time)
       ?? normalizeEpoch(body?.subscription?.endTime);
-    const seats = await refreshQwenSeats(entry);
+    let seats = [];
+    try { seats = await refreshQwenSeats(entry); } catch { seats = []; }
     state.qwen = {
       error: null,
       credits: total != null || remaining != null ? { total, remaining, addOn } : null,
@@ -616,6 +766,7 @@ export function apply(ctx, rawConfig) {
       expiresAt,
       seats,
     };
+    return true;
   }
 
   /** Per-seat credits of a team Token Plan: `subscription tokenplan seats`. */
@@ -643,31 +794,55 @@ export function apply(ctx, rawConfig) {
     return seats;
   }
 
-  async function refresh(force = false) {
-    const now = Date.now();
-    if (!force && inflight) return inflight;
-    if (!force && now - lastAttempt < 60000) return null;
-    lastAttempt = now;
+  async function performRefresh() {
+    const freshProviders = new Set();
     const tasks = [];
-    tasks.push(refreshZhipu().catch((error) => {
+    const track = (provider, promise, onError) => {
+      tasks.push(promise.then((fresh) => {
+        if (fresh) freshProviders.add(provider);
+      }, (error) => {
+        onError(error);
+      }));
+    };
+    track('zhipu', refreshZhipu(), (error) => {
       if (state.zhipu) state.zhipu.error = String(error?.message || error);
-    }));
-    tasks.push(refreshDeepSeek().catch((error) => {
+    });
+    track('deepseek', refreshDeepSeek(), (error) => {
       if (state.deepseek) state.deepseek.error = String(error?.message || error);
-    }));
-    tasks.push(refreshQwen().catch((error) => {
+    });
+    track('qwen', refreshQwen(), () => {
       if (state.qwen && typeof state.qwen.error === 'string') state.qwen.error = 'query-failed';
-    }));
-    tasks.push(refreshMoma().catch((error) => {
+    });
+    track('moma', refreshMoma(), (error) => {
       if (state.moma) state.moma.error = String(error?.message || error);
-    }));
-    inflight = Promise.all(tasks).then(() => {
-      state.fetchedAt = Date.now();
-      inflight = null;
-    }).catch(() => {
+    });
+    await Promise.all(tasks);
+    state.fetchedAt = Date.now();
+    scheduleNotificationCheck(freshProviders, notificationSnapshot(freshProviders));
+  }
+
+  function startRefresh() {
+    lastAttempt = Date.now();
+    inflight = performRefresh().finally(() => {
       inflight = null;
     });
     return inflight;
+  }
+
+  function refresh(force = false) {
+    const now = Date.now();
+    if (!force && inflight) return inflight;
+    if (!force && now - lastAttempt < 60000) return null;
+    if (inflight) {
+      if (!queuedInflight) {
+        queuedInflight = inflight.catch(() => {}).then(() => {
+          queuedInflight = null;
+          return startRefresh();
+        });
+      }
+      return queuedInflight;
+    }
+    return startRefresh();
   }
 
   ctx.effect(() => {
@@ -804,6 +979,50 @@ export function apply(ctx, rawConfig) {
       res.end(JSON.stringify(status));
     },
   }), 'dsh-usage: provider credentials route');
+
+  ctx.effect(() => ctx.webServer.register({
+    kind: 'exact',
+    path: '/dsh-usage/email-test',
+    handler: async (req, res) => {
+      if (req.method !== 'POST') {
+        res.writeHead(405, { allow: 'POST', 'content-type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ ok: false, error: 'method-not-allowed' }));
+        return;
+      }
+      const now = Date.now();
+      if (now - lastEmailTestAt < 30000) {
+        res.writeHead(429, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+        res.end(JSON.stringify({ ok: false, error: '请稍后再试发送测试邮件' }));
+        return;
+      }
+      const emailContext = await readEmailContext();
+      if (emailContext.problem) {
+        res.writeHead(400, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+        res.end(JSON.stringify({ ok: false, error: emailContext.problem }));
+        return;
+      }
+      lastEmailTestAt = now;
+      try {
+        const message = composeTestEmail();
+        const sent = await sendSmtpMail({
+          smtp: emailContext.smtp,
+          password: emailContext.password,
+          subject: message.subject,
+          text: message.text,
+        });
+        if (sent.accepted > 0) {
+          res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+          res.end(JSON.stringify({ ok: true, accepted: sent.accepted, rejected: sent.rejected }));
+        } else {
+          res.writeHead(502, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+          res.end(JSON.stringify({ ok: false, error: 'SMTP 服务器没有接受任何收件人' }));
+        }
+      } catch (error) {
+        res.writeHead(502, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+        res.end(JSON.stringify({ ok: false, error: sanitizeMailError(error, [emailContext.password]) }));
+      }
+    },
+  }), 'dsh-usage: email test route');
 
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact',

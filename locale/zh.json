@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "用量统计",
-    "description": "在侧栏查看智谱、千问与移动云 Token Plan 额度及 DeepSeek 余额"
+    "description": "在侧栏查看智谱、千问与移动云 Token Plan 额度及 DeepSeek 余额，支持阈值邮件提醒"
   }
 }
