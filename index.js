@@ -1,6 +1,14 @@
 /** Host half: fetch DeepSeek balance + Zhipu/Qwen/China Mobile token-plan quotas, serve one JSON endpoint. */
 import { execFile, spawn } from 'node:child_process';
-import { createHash, createHmac, randomUUID } from 'node:crypto';
+import {
+  constants,
+  createHash,
+  createHmac,
+  createPublicKey,
+  publicEncrypt,
+  randomBytes,
+  randomUUID,
+} from 'node:crypto';
 import { readFile, access, writeFile, rename, mkdir } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -118,6 +126,25 @@ function momaSignedUrl(method, path, params, accessKey, secretKey) {
   const query = Object.keys(all).sort()
     .map((key) => `${momaPercentEncode(key)}=${momaPercentEncode(all[key])}`).join('&');
   return `${MOMA_ENDPOINT}${path}?${query}`;
+}
+
+/** Build the envelope-encrypted DEK used by the MoMA ApiKey list endpoint. */
+export function createMomaEnvelopeDek(publicKeyBase64) {
+  if (typeof publicKeyBase64 !== 'string' || !publicKeyBase64.trim()) {
+    throw new Error('信封加密公钥格式异常');
+  }
+  const der = Buffer.from(publicKeyBase64, 'base64');
+  let publicKey;
+  try {
+    publicKey = createPublicKey({ key: der, format: 'der', type: 'spki' });
+  } catch {
+    publicKey = createPublicKey({ key: der, format: 'der', type: 'pkcs1' });
+  }
+  const aesKeyBase64 = randomBytes(32).toString('base64');
+  return publicEncrypt(
+    { key: publicKey, padding: constants.RSA_PKCS1_PADDING },
+    Buffer.from(aesKeyBase64, 'utf8'),
+  ).toString('base64');
 }
 
 function parseMomaTime(value) {
@@ -533,15 +560,23 @@ export function apply(ctx, rawConfig) {
     return true;
   }
 
-  async function fetchMoma(path, params, accessKey, secretKey) {
-    const url = momaSignedUrl('GET', path, params, accessKey, secretKey);
+  async function fetchMoma(path, params, accessKey, secretKey, options = {}) {
+    const method = options.method || 'GET';
+    const url = momaSignedUrl(method, path, params, accessKey, secretKey);
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 15000);
     try {
-      const res = await fetch(url, {
-        headers: { accept: 'application/json' },
+      const headers = { accept: 'application/json' };
+      const init = {
+        method,
+        headers,
         signal: controller.signal,
-      });
+      };
+      if (options.body !== undefined) {
+        headers['content-type'] = 'application/json';
+        init.body = JSON.stringify(options.body);
+      }
+      const res = await fetch(url, init);
       const text = await res.text();
       let body = null;
       try { body = text ? JSON.parse(text) : null; } catch {}
@@ -556,6 +591,50 @@ export function apply(ctx, rawConfig) {
     }
   }
 
+  /**
+   * The public Token Plan usage endpoints only read Mobile Cloud's aggregate
+   * snapshot. Opening the MoMA console refreshes that snapshot; the OpenAPI
+   * ApiKey list operation has the same side effect and is callable with AK/SK.
+   */
+  async function triggerMomaUsageRefresh(instanceIds, accessKey, secretKey) {
+    const publicKeyBody = await fetchMoma(
+      '/api/openapi-maas/model/apikey-v2/envelope-public-key',
+      {},
+      accessKey,
+      secretKey,
+    );
+    if (typeof publicKeyBody !== 'string' || !publicKeyBody.trim()) {
+      throw new Error('信封加密公钥格式异常');
+    }
+    const dek = createMomaEnvelopeDek(publicKeyBody);
+    let firstError = null;
+    for (const instanceId of instanceIds) {
+      try {
+        await fetchMoma(
+          '/api/openapi-maas/model/token-plan/team/apikey/list',
+          {},
+          accessKey,
+          secretKey,
+          {
+            method: 'POST',
+            body: {
+              instanceId,
+              status: null,
+              name: '',
+              pageNum: 1,
+              pageSize: 50,
+              includeDeleted: false,
+              dek,
+            },
+          },
+        );
+      } catch (error) {
+        if (!firstError) firstError = error;
+      }
+    }
+    if (firstError) throw firstError;
+  }
+
   /** Mobile Cloud MoMA team Token Plan: instance totals/expiry plus per-API-key usage. */
   async function refreshMoma() {
     if (!config.momaEnabled) { state.moma = null; return false; }
@@ -566,6 +645,26 @@ export function apply(ctx, rawConfig) {
     if (!accessKey || !secretKey) { state.moma = null; return false; }
     if (!state.moma) state.moma = { configured: true, instances: [], error: null };
     state.moma.configured = true;
+
+    // Read once to learn the instance ids, then make Mobile Cloud recompute the
+    // aggregate before reading the usage that is returned to the card.
+    const initialUsage = await fetchMoma(
+      '/api/openapi-maas/model/token-plan/team/instance/usage',
+      {},
+      accessKey,
+      secretKey,
+    );
+    const instanceIds = [...new Set((Array.isArray(initialUsage) ? initialUsage : [])
+      .map((row) => (row && row.instanceId != null ? String(row.instanceId) : null))
+      .filter(Boolean))];
+    let triggerError = null;
+    if (instanceIds.length > 0) {
+      try {
+        await triggerMomaUsageRefresh(instanceIds, accessKey, secretKey);
+      } catch (error) {
+        triggerError = error;
+      }
+    }
 
     const [usageResult, keyResult] = await Promise.allSettled([
       fetchMoma('/api/openapi-maas/model/token-plan/team/instance/usage', {}, accessKey, secretKey),
@@ -649,7 +748,12 @@ export function apply(ctx, rawConfig) {
       });
     }
     state.moma.instances = instances;
-    state.moma.error = keyError ? String(keyError?.message || keyError) : null;
+    state.moma.error = keyError || triggerError
+      ? [
+          keyError ? String(keyError?.message || keyError) : '',
+          triggerError ? `汇总刷新触发失败: ${String(triggerError?.message || triggerError)}` : '',
+        ].filter(Boolean).join(' · ')
+      : null;
     return true;
   }
 

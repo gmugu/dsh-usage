@@ -119,6 +119,8 @@ qianwen login
 
 移动云卡片在设置页有“启用移动云 Token Plan”开关；关闭后不请求移动云接口并隐藏卡片，已保存的 AK/SK 会保留。
 
+套餐余量来自移动云 OpenAPI。移动云文档注明套餐包用量明细展示可能存在一定时延，实际扣减以真实用量为准。实测移动云的用量汇总快照不会按固定周期自动更新：控制台关闭期间通过 Token Plan 产生的用量，`instance/usage` 和 `apikey/usage` 可能一直停留在旧值；访问 MoMA 控制台后已用量才会更新。本项目在刷新移动云卡片前，会先调用 OpenAPI 的 `POST /api/openapi-maas/model/token-plan/team/apikey/list`（带信封加密 DEK）对账号下的实例逐个触发同样的汇总刷新，然后再读取 `instance/usage` 和 `apikey/usage`。这条路径只用 AK/SK，不需要控制台登录态；如果触发失败，卡片会显示错误。
+
 卡片会自动查询账号下全部团队版实例。接口的 `mode` 为 `MT` 时按移动 Token（MT）显示，否则按 Token 显示。卡片以实例接口的总额度 / 余量为准，API Key 明细展示各 Key 的已用量。如果移动云返回“需要主账号才能进行此操作”，请改用主账号创建的 AccessKey。
 
 ### 智谱团队套餐必读
